@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agents board</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/agents/ui.css">
+</head>
+<body>
+<header class="bar">
+  <h1>Agents</h1>
+  <span id="link" class="chip" data-state="connecting">connecting…</span>
+  <span id="budget" class="chip"></span>
+  <span id="hosts" class="chips"></span>
+  <input id="filter" type="search" placeholder="filter title, path or provider" aria-label="Filter sessions">
+  <span id="notice" class="notice" role="status" aria-live="polite"></span>
+</header>
+<p id="readonly" class="banner" hidden></p>
+<main id="cards" class="cards"></main>
+<script type="module" src="/agents/ui.js"></script>
+</body>
+</html>

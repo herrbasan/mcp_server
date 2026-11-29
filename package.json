@@ -13,6 +13,7 @@
         "test:chart": "node tests/chart-smoke.mjs",
         "test:codereview": "node tests/codereview-agent-test.mjs",
         "test:stylereview": "node tests/stylereview-agent-test.mjs",
+        "test:agents": "node --test tests/agents-ahp.test.mjs tests/agents-board.test.mjs tests/agents-create.test.mjs && node tests/agents-board-ux-test.mjs",
         "test:embed": "node tests/embed-client-guard.test.mjs",
         "test:v2": "node tests/v2-hash.test.mjs && node --test tests/search-options.test.mjs && node --test tests/vdb-merge.test.mjs && node tests/nvdb-v2-e2e.test.mjs",
         "test:v2-hash": "node tests/v2-hash.test.mjs",

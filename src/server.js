@@ -1097,6 +1097,76 @@ The spec format is NOT guessable. Call chart.guide before writing one.
 
 
 ═══════════════════════════════════════════════════════════════
+AGENTS — VS Code agent observation and explicit chat control
+═══════════════════════════════════════════════════════════════
+
+Observe and instruct the SAME live sessions shown by VS Code through the Agent
+Host Protocol. Attaches to existing editor-owned endpoints and keeps state in
+RAM. Explicit agents.send/cancel calls may queue or steer chat input and cancel
+turns; agents.approve explicitly approves or denies one pending tool call after
+validating its live state. agents.create provisions a genuinely fresh session
+through one createSession request, with host-validated workspace/config and no
+automatic retry. These tools cannot create additional chats, write host files,
+open terminals, or run unrelated automation. Actions are never retried automatically. The
+agent never starts, stops, or replaces a host. Controlled by
+agents.agents.disabled; changing that setting requires a workshop restart and
+client reconnect.
+
+  agents.endpoints — {}
+      Discover live local VS Code agent hosts and report negotiated protocol
+      version and health. Credentials and credential-bearing URLs are never
+      returned.
+
+  agents.sessions — { host?, includeIdle?, includeArchived?, limit? }
+      Bounded live session catalogue. Defaults to active/non-idle sessions
+      and limit 20 (max 100). Returns opaque host/session handles, provider,
+      status, decoded working directories, activity, and timestamps.
+
+  agents.watch — { host?, session?, chat?, since? }
+      Non-blocking drain of one session and one chat (default chat unless chat
+      is supplied), or host-root state when session is omitted. Returns current
+      snapshots and scoped action envelopes after the cursor. Cursors bind to
+      the actual session+chat and live only in RAM. Includes active/pending
+      turn state; finished-turn history is not fetched. Maximum 8 sessions.
+
+  agents.send — { host?, session*, chat?, text*, mode? }
+      Explicitly instruct an existing full-interactivity chat. Nonblocking:
+      returns a pending handle and watch cursor, not the finished response.
+      mode auto (default) steers an active turn or queues when idle; steer
+      requires an active turn; queue creates a follow-up. States: started,
+      pending, rejected, or unconfirmed. Never auto-retries or approves tools.
+      Follow with agents.watch({session, chat, since: returned cursor}).
+
+  agents.cancel — { host?, session*, chat?, turnId?, pendingId? }
+      Cancel the active/specified turn, or remove a pending message by id.
+      Turn cancellation is confirmed from materialized chat state, not merely
+      from the host echo. Unknown pending ids return absent without dispatch.
+
+  agents.approve — { host?, session*, chat?, toolCallId?, decision*, reason?,
+                     reasonMessage?, selectedOptionId? }
+      Approve or deny ONE live pending-confirmation tool call. decision is
+      approve|deny; denial reason is denied|skipped (default denied). If several
+      calls are pending, toolCallId is required. Result confirmation, edited
+      input, bulk approval and auto-approval are refused. State is verified after
+      dispatch; an accepted no-op echo returns unconfirmed, never confirmed.
+      Follow with agents.watch({session, chat, since: returned cursor}).
+
+  agents.create — { host?, workspace*, provider*, model?, mode?, approval? }
+      Provision a FRESH empty session/default chat on the existing editor host.
+      workspace is one absolute path; provider must be advertised by that host.
+      Optional model/mode/approval (manual|assisted|allowAll) are accepted only
+      through the host's resolveSessionConfig schema. Returns confirmed real
+      handles, or unconfirmed/rejected without ever retrying creation. VS Code's
+      client-side chat.defaultConfiguration.approvals and workspace trust are
+      not observable to this client; reported metadata is host-observed only.
+
+BOARD: /agents is the live multi-session board with observation, instruction,
+steering, cancellation, and approval controls. /agents/events is its SSE stream.
+Browser mutations are loopback-only + same-origin; remote boards are read-only.
+Tool results carry a structured ui link to the relevant board card.
+
+
+═══════════════════════════════════════════════════════════════
 MEDIA — Render into storage (nMedia proxy)
 ═══════════════════════════════════════════════════════════════
 
@@ -1622,6 +1692,10 @@ IMPORTANT RULES
         "media.process": "media_process",
 
         "telemetry.report": "telemetry_report",
+
+        "agents.endpoints": "agents_endpoints", "agents.sessions": "agents_sessions",
+        "agents.watch": "agents_watch", "agents.send": "agents_send", "agents.cancel": "agents_cancel",
+        "agents.approve": "agents_approve", "agents.create": "agents_create",
 
         "usage-monitor.usage_scan": "usage_scan", "usage-monitor.usage_status": "usage_status",
 

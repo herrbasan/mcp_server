@@ -1,0 +1,106 @@
+{
+    "agent": "agents",
+    "description": "Observe and steer live VS Code agent-host sessions (Agent Host Protocol) over the editor-managed endpoint. Discovers hosts from the local endpoint registry, projects the session catalogue, drains per-session state plus raw protocol action envelopes, can instruct or steer an EXISTING session's chat, cancel a turn or a pending message, decide ONE parked tool-call confirmation (approve or deny), and create ONE new empty session in an explicit workspace. agents.watch also projects a delegated task as active, pending, complete, failed, cancelled or unknown — never inferring an outcome from absence. Serves a live /agents board and /agents/events SSE stream. No fan-out, no host files or terminals, no automation, no model calls. Connections, board pins and cursors are RAM-only.",
+    "tools": [
+        {
+            "name": "agents_endpoints",
+            "description": "Registered local VS Code agent hosts and their health: host handle, product, pid, transport, negotiated protocol version, live agent providers, active session count, watched sessions and buffered events. Connects on demand; an unreachable host is reported as such with a redacted error and never blocks the others. Read-only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "agents_sessions",
+            "description": "Live session catalogue across registered agent hosts, newest activity first. Defaults to active sessions only (in-progress, input-needed, error) and returns at most 20. Working directories are native absolute paths; phase is derived from the host status bitset and the raw status is included; the default chat handle is included. Chat counts are deliberately absent: the list projection is not a complete chat count. A catalogue larger than the configured scan cap fails loudly instead of returning a partial list. Pass the returned session handle to agents.watch.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string", "description": "Restrict to one host handle from agents.endpoints. Required only when several hosts are registered." },
+                    "includeIdle": { "type": "boolean", "default": false, "description": "Include idle sessions, not just active ones." },
+                    "includeArchived": { "type": "boolean", "default": false, "description": "Include sessions the editor archived." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "Maximum sessions returned. Values above 100 are refused rather than clamped." }
+                }
+            }
+        },
+        {
+            "name": "agents_watch",
+            "description": "Non-blocking drain of one session and one of its chats, or of host-level state when no session is given. Every call re-reads the session and chat from the host, so the state is current even when an earlier call cached it. Returns a `task` projection for an existing delegated turn: state active|pending|complete|failed|cancelled|unknown, plus the host's raw terminalState (complete|error|cancelled|null) and a separate outcome (unknown|interrupted|failed|cancelled). A turn reported `complete` with no further evidence is outcome `unknown` — never success — and an interruption is named only when VS Code's own marker is present, with outcomeBasis naming that evidence and its low confidence. Pass turnId to ask about one turn (an aged-out turn is recovered with bounded fetchTurns paging, and exhaustion reports unknown) or pendingId to ask whether a handle is still queued. Absence is never terminal. Only actions for the requested session and chat are returned (root-level actions for a host watch) — other sessions and sibling chats never leak into this drain. Without chat the session's default chat is used. The cursor is bound to the session AND chat that produced it. The event ring is bounded: if the cursor is older than what is buffered for those channels the result says truncated. A read-only worker chat stays observable here; only writes are refused. Live state only — finished turn history is fetched only to recover a named turn.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "description": "Session handle from agents.sessions, e.g. ahp-session:/<uuid>. Omit for host-level state." },
+                    "chat": { "type": "string", "description": "Optional chat handle to watch instead of the session's default chat. Must be one of the session's chatHandles (returned by this tool)." },
+                    "host": { "type": "string", "description": "Host handle from agents.endpoints. Required only when several hosts are registered." },
+                    "since": { "type": "string", "description": "Opaque cursor returned by a previous agents.watch call (or by agents.send/agents.cancel/agents.approve). Bound to that session+chat; omit for a fresh snapshot and task recovery." },
+                    "turnId": { "type": "string", "description": "Ask about one specific turn. Not found in live state triggers bounded fetchTurns paging; if it stays absent the task is `unknown` with a recovery note, never `complete`." },
+                    "pendingId": { "type": "string", "description": "Ask whether a pending message handle is still queued. A handle absent from live state is `unknown`: consumption and withdrawal look identical on the wire." }
+                }
+            }
+        },
+        {
+            "name": "agents_send",
+            "description": "Send an instruction into an EXISTING session's chat — the same chat the user sees in VS Code — and return immediately. Non-blocking: it ends at the host's acceptance echo and returns an opaque pending handle plus a watch cursor for that session+chat, never holding the call open for the turn. mode auto steers the running turn when one is active and queues otherwise; steer is refused on an idle chat because the host would retain the message silently; queue is always allowed. The text appears in the editor as a user message. The turn can still stop on a tool-call confirmation that only the user can answer — this tool never approves anything. state: started (turnId present only when an observed consumption event proves it), pending (still queued), rejected (rejectionReason explains), or unconfirmed (no echo, or the pending entry vanished with no consumption observed — verify with agents.watch; never assume success). Progress is read with agents.watch({session, chat, since: cursor}).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "description": "Session handle from agents.sessions, e.g. ahp-session:/<uuid>." },
+                    "chat": { "type": "string", "description": "Optional chat handle from agents.watch; must be one of the session's chats. Defaults to the session's default chat." },
+                    "text": { "type": "string", "description": "The instruction. Non-empty, at most 32768 bytes." },
+                    "mode": { "type": "string", "enum": ["auto", "steer", "queue"], "default": "auto", "description": "auto (default) steers an active turn, queues when idle. steer requires an active turn. queue always queues as a follow-up turn." },
+                    "host": { "type": "string", "description": "Host handle from agents.endpoints. Required only when several hosts are registered." }
+                },
+                "required": ["session", "text"]
+            }
+        },
+        {
+            "name": "agents_cancel",
+            "description": "Cancel either the active turn of a chat or a pending message. Exactly one target: pass pendingId to withdraw a message that has not been consumed — any pending id present in live chat state is eligible, whoever submitted it, matched by id and kind (an unknown id returns state absent without dispatching) — or turnId to cancel a specific active turn; passing neither cancels the chat's active turn. Cancels the turn only when the host confirms it — the acceptance echo is not proof, because a host echoes an inactive-turn cancel without rejection and does nothing, so the outcome is settled from the turn list (state confirmed) or reported unconfirmed. No approvals, no retries.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "description": "Session handle from agents.sessions." },
+                    "chat": { "type": "string", "description": "Optional chat handle from agents.watch. Defaults to the session's default chat." },
+                    "pendingId": { "type": "string", "description": "A pending message id from live chat state — any id, not only one returned by agents.send." },
+                    "turnId": { "type": "string", "description": "The active turn id from agents.watch or from agents.send." },
+                    "host": { "type": "string", "description": "Host handle from agents.endpoints. Required only when several hosts are registered." }
+                },
+                "required": ["session"]
+            }
+        },
+        {
+            "name": "agents_approve",
+            "description": "Approve or deny exactly ONE tool call that the live host currently parks in a confirmation state. The call is discovered from the session's inputNeeded aggregate (falling back to the chat's own parked tool calls), validated as still `pending-confirmation` in that exact session+chat+turn immediately before dispatch, and confirmed afterwards from FRESH state — the host echo only proves a frame was accepted, so an accepted no-op stays `unconfirmed`. state: confirmed (state matches the decision), rejected (host refused), unconfirmed (no echo, or the observed state does not prove the decision — including another client deciding it), absent (nothing was dispatched: the call is resolved, unknown, or the handle does not match). Pass toolCallId to name the call; it may be omitted only when exactly one confirmation is pending in that chat. If the confirmation offers options, selectedOptionId is required — a plain approve would choose one for you. A call waiting on RESULT confirmation is refused: that is chat/toolCallResultConfirmed, which this phase does not send. No bulk approval, no auto-approval policy, no edited tool input, and dispatches are never retried.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "description": "Session handle from agents.sessions." },
+                    "chat": { "type": "string", "description": "Optional chat handle from agents.watch. Defaults to the session's default chat." },
+                    "toolCallId": { "type": "string", "description": "The tool call to decide. Omit only when exactly one confirmation is pending in that chat; ambiguity is refused, never resolved." },
+                    "decision": { "type": "string", "enum": ["approve", "deny"], "description": "approve sends confirmed:'user-action'; deny sends reason denied or skipped." },
+                    "reason": { "type": "string", "enum": ["denied", "skipped"], "default": "denied", "description": "Denial reason. Refused with decision approve." },
+                    "reasonMessage": { "type": "string", "description": "Optional plain-text explanation for a denial." },
+                    "selectedOptionId": { "type": "string", "description": "Required when the confirmation offers options; must be one of the offered ids." },
+                    "host": { "type": "string", "description": "Host handle from agents.endpoints. Required only when several hosts are registered." }
+                },
+                "required": ["session", "decision"]
+            }
+        },
+        {
+            "name": "agents_create",
+            "description": "Create exactly ONE new empty session plus its default chat on an existing editor-owned host, in one explicit absolute workspace. The client names a fresh session URI, so the request already carries the only identity the protocol offers; state is 'confirmed' only after a host snapshot names that URI, reports the requested provider and workspace, and its default chat is observed with no active turn, no retained turns and no queued input. `ready` is separate from identity: lifecycle creating|ready. A creating, confirmed-empty Copilot CLI session is provisional: its provider backing is deferred until the first queued send, which is allowed and triggers session/ready during that turn. No active client or editor action is required. Only lifecycle failed or a creationError refuses control; after a send, a materialization failure may leave lifecycle creating without creationError, so inspect the chat's turn/error state. A lifecycle of 'failed' is returned as state 'rejected' with the observed metadata, never as success. Optional model/mode/approval are the host's own configuration preferences: they are validated against the schema resolveSessionConfig advertises and refused when that schema does not offer them — nothing is written blind, and only values actually echoed in SessionState.config.values are reported. The returned session/chat handles work immediately with agents.watch, agents.send, agents.cancel and agents.approve, and the session appears in agents.sessions and the board with no special case. Timeout, dropped connection or mismatched state return 'unconfirmed' with the requested session as a reconciliation key; exactly one createSession frame is ever sent, because VS Code accepts a duplicate same-uri create rather than refusing it. Creation consumes one session and one chat watch slot, so it is refused before anything is sent when that capacity is gone. LIMITS: an approval preference is applied only if the host honours it — VS Code applies chat.defaultConfiguration.approvals in its editor client and the AHP host does not read it, so an external client cannot inherit or verify that setting; workspace trust is the same client-side behaviour and is reported 'not-observed', never guessed from host files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string", "description": "One absolute folder path, exactly as the host's pathStyle writes it (e.g. D:\\DEV\\project). Relative paths, trailing separators, '.'/'..' segments and multiple workspaces are refused — one session, one workspace, no ambiguity." },
+                    "provider": { "type": "string", "description": "Agent provider advertised by the host root, e.g. copilotcli. Validated against the live root state before anything is sent." },
+                    "host": { "type": "string", "description": "Host handle from agents.endpoints. Required when several hosts are registered; a host is never guessed." },
+                    "model": { "type": "string", "description": "Optional model preference. Accepted only when the host's resolveSessionConfig schema advertises a model property; a value outside its enum is refused." },
+                    "mode": { "type": "string", "description": "Optional agent mode preference, validated against the host's offered enum (known values interactive, plan, autopilot). Refused when the schema does not advertise it." },
+                    "approval": { "type": "string", "enum": ["manual", "assisted", "allowAll"], "description": "Optional approval preference, mapped onto whichever of approval / approvalMode / autoApprove the host schema offers with a matching enum value. Omitted, the host's own resolved defaults apply." }
+                },
+                "required": ["workspace", "provider"]
+            }
+        }
+    ]
+}

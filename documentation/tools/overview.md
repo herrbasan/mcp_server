@@ -39,6 +39,7 @@ nesting level.
 | **harvest** | `harvest.collect` | Pass 1 of docs harvesting: discover a seed's section, render every page into storage, write a manifest listing every discovered link. No model. | [harvest.md](harvest.md) |
 | **research** | `research.topic` | Multi-engine search → scrape → cite-tracked synthesis + confidence evaluation, with unretrieved sources named in the report. | [browser.md](browser.md) |
 | **forge** | `forge.write/update/read/list/delete/call/stop/history/rollback/help` | Git-versioned custom tools executing in isolated worker threads. | [forge.md](forge.md) |
+| **agents** | `agents.endpoints/sessions/watch/send/cancel/approve/create` | Observe and orchestrate live VS Code sessions over AHP, including genuinely fresh session provisioning. Includes `/agents` board + SSE, bounded scoped watches, explicit send/steer/cancel/approve, conservative terminal outcomes, and the durable chat-task watch contract. | [agents.md](agents.md) |
 | **chat** | `chat.create/models/send/inject/list/status/history/update/compact/delete` | Named headless LLM sessions, persisted to disk, full workshop tool access. | [chat.md](chat.md) |
 | **llm** | `llm.query`, `llm.session_create/query/close` | One-shot clean-context queries + in-memory pinned sessions. | [llm.md](llm.md) |
 | **github** | `git.read/tree/log/commit/diff/branches/repo_info`, `git.search_repos/code/issues`, `git.issue_*`, `git.pr_list/get` (17) | GitHub REST relay (read-heavy; issue writes). Needs `GIT_TOKEN`. | [github.md](github.md) |

@@ -1,0 +1,212 @@
+/* Scoped to the /agents page. No framework, no theme tokens to inherit:
+   this is a control surface, not a document. */
+
+:root {
+  --bg: #0f1419;
+  --panel: #161d26;
+  --line: #26303c;
+  --text: #dbe4ee;
+  --muted: #8fa0b3;
+  --accent: #4aa3ff;
+  --ok: #3ecf8e;
+  --warn: #e5b567;
+  --bad: #e06c75;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.45 "Segoe UI", system-ui, sans-serif;
+}
+
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+
+.bar h1 { font-size: 15px; margin: 0 8px 0 0; letter-spacing: .04em; text-transform: uppercase; }
+
+.chip {
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.chip[data-state="live"] { color: var(--ok); border-color: #2b5c46; }
+.chip[data-state="retrying"] { color: var(--warn); border-color: #5c4a2b; }
+.chip[data-state="offline"] { color: var(--bad); border-color: #5c2b2b; }
+
+.chips { display: flex; gap: 6px; flex-wrap: wrap; }
+
+#filter {
+  flex: 1 1 200px;
+  min-width: 160px;
+  background: #0c1116;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--text);
+  padding: 5px 8px;
+  font: inherit;
+}
+
+.notice { color: var(--muted); font-size: 12px; }
+.notice[data-kind="error"] { color: var(--bad); }
+.notice[data-kind="ok"] { color: var(--ok); }
+
+.banner {
+  margin: 0;
+  padding: 8px 16px;
+  background: #2a2118;
+  color: var(--warn);
+  border-bottom: 1px solid #4a3a20;
+  font-size: 13px;
+}
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
+  gap: 12px;
+  padding: 16px;
+  align-items: start;
+}
+
+.card {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.card[data-phase="input-needed"] { border-color: #7a5c1f; }
+.card[data-phase="error"] { border-color: #6b2d2d; }
+
+.card-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 10px 12px 6px;
+  flex-wrap: wrap;
+}
+
+.card-title {
+  font-weight: 600;
+  font-size: 14px;
+  flex: 1 1 180px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.phase {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  border-radius: 4px;
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+.phase[data-phase="input-needed"] { color: var(--warn); border-color: #5c4a2b; }
+.phase[data-phase="in-progress"] { color: var(--accent); border-color: #274a6b; }
+.phase[data-phase="error"] { color: var(--bad); border-color: #5c2b2b; }
+.phase[data-phase="idle"] { color: var(--muted); }
+
+.card-body { padding: 0 12px 10px; display: grid; gap: 4px; font-size: 12.5px; }
+
+.row { display: flex; gap: 8px; min-width: 0; }
+.row dt { color: var(--muted); flex: 0 0 auto; }
+.row dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.unobserved { color: var(--muted); font-style: italic; }
+
+/* A terminal turn is not automatically a success: `complete` with no host
+   verdict stays neutral, and only an explicit success could ever be green. */
+dd[data-outcome="succeeded"] { color: var(--ok); }
+dd[data-outcome="interrupted"] { color: var(--warn); }
+dd[data-outcome="failed"] { color: var(--bad); }
+dd[data-outcome="cancelled"],
+dd[data-outcome="unknown"] { color: var(--muted); }
+
+.card-actions { display: flex; gap: 6px; padding: 0 12px 10px; flex-wrap: wrap; }
+
+button {
+  font: inherit;
+  font-size: 12.5px;
+  background: #1d2733;
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: .45; cursor: not-allowed; }
+button.primary { background: #1b3a5c; border-color: #2b5c8f; }
+button.danger { background: #3a1d1d; border-color: #6b2d2d; color: #f2b8b8; }
+button.ghost { background: transparent; }
+
+.panel { border-top: 1px solid var(--line); padding: 10px 12px; display: grid; gap: 10px; }
+.panel h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); margin: 0; }
+
+.pending {
+  border: 1px solid #5c4a2b;
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: grid;
+  gap: 6px;
+  background: #1e1a12;
+}
+.pending[data-kind="input"] { border-color: #2b4a5c; background: #12191e; }
+.pending-msg { font-family: Consolas, monospace; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.pending-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.pending select, .pending input, .composer textarea, .composer select {
+  font: inherit;
+  font-size: 12.5px;
+  background: #0c1116;
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px 6px;
+}
+
+.transcript { display: grid; gap: 6px; max-height: 300px; overflow: auto; padding-right: 4px; }
+.part { border-left: 2px solid var(--line); padding-left: 8px; }
+.part[data-kind="toolCall"] { border-left-color: #2b5c8f; }
+.part[data-kind="error"] { border-left-color: #6b2d2d; }
+.part-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12.5px; }
+.part-meta { color: var(--muted); font-size: 11.5px; }
+
+.composer { display: grid; gap: 6px; }
+.composer textarea { width: 100%; min-height: 56px; resize: vertical; }
+.composer-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+
+.ribbon {
+  margin: 0 12px 10px;
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 12.5px;
+  background: #16202a;
+  border: 1px solid var(--line);
+}
+.ribbon[data-state="confirmed"] { border-color: #2b5c46; color: var(--ok); }
+.ribbon[data-state="unconfirmed"] { border-color: #5c4a2b; color: var(--warn); }
+.ribbon[data-state="interrupted"] { border-color: #5c4a2b; color: var(--warn); }
+.ribbon[data-state="unknown"] { border-color: var(--line); color: var(--muted); }
+.ribbon[data-state="rejected"], .ribbon[data-state="absent"] { border-color: #6b2d2d; color: var(--bad); }
+
+.empty { color: var(--muted); padding: 24px 16px; }
