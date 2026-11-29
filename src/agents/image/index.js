@@ -204,16 +204,19 @@ async function renderOriginal(rawBase64) {
 }
 
 // ── image.generate dispatch ─────────────────────────────────────────────────
-// Two backends, one contract: model ids served by nGen render locally on
-// COOLKID through the service API (lib/ngen-client), everything else keeps
-// the gateway's cloud routing. nGen's model list is discovered live per call —
-// never a hardcoded copy; the service adds and removes models on its own
-// schedule, and residency/busy state is surfaced to the caller.
+// Two backends, one contract: `coolkid-<ngen-id>` renders locally on COOLKID
+// through the service API (lib/ngen-client), every bare id stays on the
+// gateway's cloud routing (issue #98). The split is purely lexical — cloud
+// entries own their exact names, so `minimax-h3-image` is always cloud even
+// though nGen serves a same-named local checkpoint, and nGen being down can
+// never touch cloud availability. No silent substitution in either direction:
+// a bare id that only nGen serves fails loudly with the `coolkid-` alias, and
+// a `coolkid-*` typo fails against nGen's live list instead of a paid model.
 
-// nGen models are addressed by their service ids ('z-image'). The historical
-// gateway alias 'coolkid-<id>' is still accepted and normalized. An explicit
-// alias is a commitment to nGen: a typo must fail against the live list, not
-// quietly render on a paid cloud model.
+// nGen models are addressed by their service ids behind the explicit
+// 'coolkid-' alias prefix — historical gateway naming, kept as THE local
+// alias. The alias is handled here, not by gateway entries, so it survives
+// the gateway's coolkid-* retirement.
 const NGEN_ALIAS_PREFIX = 'coolkid-';
 
 function ngenCandidate(model) {
@@ -229,24 +232,54 @@ async function ngenDiscoverModels() {
     return Array.isArray(res?.models) ? res.models : [];
 }
 
+// The gateway's live cloud image model ids — used to enrich failures so a
+// mistyped or shadowed id is obvious. Cloud entries own their exact bare
+// names; the local variants of shared checkpoints are addressed as
+// coolkid-<id> (issue #98).
+async function gatewayImageModels() {
+    const headers = {};
+    if (gatewayAccessKey) headers['Authorization'] = `Bearer ${gatewayAccessKey}`;
+    const res = await fetch(`${gatewayHttp}/v1/models?type=image`, { headers, signal: AbortSignal.timeout(15000) });
+    if (!res.ok) throw new Error(`gateway model list failed: ${res.status} ${await res.text()}`);
+    const list = await res.json();
+    return (Array.isArray(list?.data) ? list.data : []).map((m) => m.id).filter(Boolean);
+}
+
+// Gateway failure — enrich with both live lists. Never substitutes: a bare
+// id that only nGen serves is named as needing its coolkid- alias, not
+// rerouted, and an unreachable nGen is stated, not fallen through.
+async function gatewayFailureNote(status, text, requestedModel) {
+    const parts = [`Gateway image generation failed: ${status} ${text}`];
+    const [cloudIds, ngenModels] = await Promise.all([
+        gatewayImageModels().catch(() => null),
+        ngenDiscoverModels().catch(() => null),
+    ]);
+    if (cloudIds?.length) parts.push(`gateway cloud image models: ${cloudIds.join(', ')}`);
+    const candidate = requestedModel ? ngenCandidate(requestedModel) : null;
+    if (candidate && ngenModels?.some((m) => m.id === candidate)) {
+        parts.push(`"${requestedModel}" is served by nGen (${ngenBaseUrl}) — use "${NGEN_ALIAS_PREFIX}${candidate}" for the local render; bare ids stay on the gateway`);
+    } else if (ngenModels) {
+        parts.push(`nGen (local, ${ngenBaseUrl}) serves: ${formatNgenModels(ngenModels)}`);
+    } else {
+        parts.push(`nGen (${ngenBaseUrl}) is unreachable — local models are down too`);
+    }
+    return parts.join(' — ');
+}
+
 async function routeModel(requestedModel) {
     if (!requestedModel) return { backend: 'gateway' };
-    const explicit = requestedModel.startsWith(NGEN_ALIAS_PREFIX);
+    // Bare ids are the gateway's: cloud entries keep their exact names and
+    // cloud calls never touch nGen (issue #98).
+    if (!requestedModel.startsWith(NGEN_ALIAS_PREFIX)) return { backend: 'gateway' };
     const candidate = ngenCandidate(requestedModel);
     let models;
     try {
         models = await ngenDiscoverModels();
     } catch (err) {
-        if (explicit) throw new Error(`nGen service is off (${ngenBaseUrl}: ${err.message}) — "${requestedModel}" names an nGen model and has no dispatch path`);
-        logger.warn(`[image] nGen unreachable (${err.message}) — routing "${requestedModel}" to the gateway`, null, 'Image');
-        return { backend: 'gateway', ngenDown: true };
+        throw new Error(`nGen service is off (${ngenBaseUrl}: ${err.message}) — "${requestedModel}" names an nGen model and has no dispatch path`);
     }
-    // An id nGen serves always dispatches to nGen — the same-named gateway
-    // cloud entry (minimax-h3-image) is deliberately shadowed by the local,
-    // free model of the same weights.
     if (models.some((m) => m.id === candidate)) return { backend: 'ngen', model: candidate, models };
-    if (explicit) throw new Error(`nGen has no model "${candidate}" — live list: ${formatNgenModels(models)}`);
-    return { backend: 'gateway', models };
+    throw new Error(`nGen has no model "${candidate}" — live list: ${formatNgenModels(models)}`);
 }
 
 // MCP progress notifications carry numbers; nGen progress shape is the
@@ -375,8 +408,9 @@ export async function image_generate(args, ctx) {
         }
         meta = { backend: 'ngen', model: route.model, baseUrl: ngenBaseUrl, jobId: done.id, usage: done.usage ?? null, models: route.models, failed };
     } else {
-        // Gateway cloud path — unchanged behavior. Unknown-model failures now
-        // name what nGen actually serves, so a mistyped local id is obvious.
+        // Gateway cloud path — unchanged behavior. Failures now carry both
+        // live lists, so a bare id that only nGen serves points at its alias
+        // instead of silently rendering anywhere (issue #98).
         const body = { prompt: args.prompt };
         if (args.model) body.model = args.model;
         if (args.size) body.size = args.size;
@@ -402,10 +436,7 @@ export async function image_generate(args, ctx) {
             });
             if (!res.ok) {
                 const text = await res.text();
-                const ngenNote = route.models?.length
-                    ? ` — nGen (${ngenBaseUrl}) currently serves: ${formatNgenModels(route.models)}`
-                    : (route.ngenDown ? ` — nGen (${ngenBaseUrl}) is unreachable, local models are down too` : '');
-                throw new Error(`Gateway image generation failed: ${res.status} ${text}${ngenNote}`);
+                throw new Error(await gatewayFailureNote(res.status, text, args.model));
             }
             gen = await res.json();
         } catch (err) {
@@ -429,7 +460,7 @@ export async function image_generate(args, ctx) {
         if (slots.length === 0) {
             throw new Error(`image_generate: ${images.length} image slot(s) came back but none carried bytes${failed.length > 0 ? ` — upstream: ${failed.join('; ')}` : ''}`);
         }
-        meta = { backend: 'gateway', model: gen.model ?? args.model ?? null, usage: gen.usage ?? null, models: route.models ?? null, ngenDown: route.ngenDown ?? false, failed };
+        meta = { backend: 'gateway', model: gen.model ?? args.model ?? null, usage: gen.usage ?? null, failed };
     }
 
     // Render variants + persist, one output set per returned image

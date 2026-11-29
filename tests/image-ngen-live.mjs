@@ -42,7 +42,7 @@ ok(unknown && models.every((m) => unknown.message.includes(m.id)), 'unknown-mode
 // 2. Fast model, explicit grid size.
 const fast = await image_generate({
     prompt: 'a single red circle centered on a white background, flat minimal',
-    model: 'z-image', size: '1024x1024', seed: 42, name: 'ngen-live-fast'
+    model: 'coolkid-z-image', size: '1024x1024', seed: 42, name: 'ngen-live-fast'
 });
 const fastText = fast.content[0].text;
 ok(fast.isError === false && fastText.includes('model z-image · nGen'), 'z-image render reports nGen origin');
@@ -57,10 +57,10 @@ console.log(`      ${fastText.split('\n')[0]}`);
 console.log('ming-image-0.2-design 2048² via jobs — this takes a few minutes…');
 const blocker = image_generate({
     prompt: 'a quiet lighthouse harbor at dawn, muted watercolor palette',
-    model: 'ming-image-0.2-design', size: '2048x2048', name: 'ngen-live-ming'
+    model: 'coolkid-ming-image-0.2-design', size: '2048x2048', name: 'ngen-live-ming'
 });
 await new Promise((r) => setTimeout(r, 5000)); // let the ming job reach the gate
-const busy = await image_generate({ prompt: 'quick sketch', model: 'z-image', size: '1024x1024' }).then(
+const busy = await image_generate({ prompt: 'quick sketch', model: 'coolkid-z-image', size: '1024x1024' }).then(
     () => null,
     (err) => err
 );
@@ -72,7 +72,7 @@ ok(slow.isError === false && slow.content[0].text.includes('model ming-image-0.2
 const ac = new AbortController();
 const cancelled = image_generate({
     prompt: 'an extremely elaborate mandala, ultra detailed, fine linework',
-    model: 'ming-image-0.2-design', size: '2048x2048', name: 'ngen-live-cancel'
+    model: 'coolkid-ming-image-0.2-design', size: '2048x2048', name: 'ngen-live-cancel'
 }, { signal: ac.signal });
 await new Promise((r) => setTimeout(r, 8000)); // reach the GPU, get some steps in
 ac.abort(new Error('test cancel'));

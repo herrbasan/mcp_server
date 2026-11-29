@@ -15,10 +15,16 @@ let previewFailure = false;
 let lastGenerationBody = null;
 
 // nGen fixture — the service API the tool now dispatches through
+// The collision pair is deliberate: nGen serves ids the gateway cloud also
+// uses (minimax-h3-image) — routing must stay lexical, not discovery-based.
 const ngenModels = [
     { id: 'z-image', engine: 'comfy', installed: true, modalities: ['image'], resident: false, busy: false },
-    { id: 'ming-image-0.2-design', engine: 'comfy', installed: true, modalities: ['image'], resident: true, busy: false }
+    { id: 'ming-image-0.2-design', engine: 'comfy', installed: true, modalities: ['image'], resident: true, busy: false },
+    { id: 'krea2', engine: 'comfy', installed: true, modalities: ['image'], resident: false, busy: false },
+    { id: 'minimax-h3-image', engine: 'comfy', installed: true, modalities: ['image'], resident: false, busy: false }
 ];
+// The gateway fixture's cloud catalog — mirrors the live gateway's image ids.
+const cloudModelIds = ['krea-2-image', 'krea-2-large-image', 'qwen-image', 'muse-image', 'minimax-h3-image'];
 const jobStore = new Map();
 const jobsPosted = [];
 const jobsDeleted = [];
@@ -40,9 +46,9 @@ const server = http.createServer(async (req, res) => {
         let body = '';
         for await (const chunk of req) body += chunk;
         lastGenerationBody = JSON.parse(body);
-        if (lastGenerationBody.model === 'ghost-cloud-model') {
+        if (lastGenerationBody.model && !cloudModelIds.includes(lastGenerationBody.model)) {
             res.writeHead(404, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: { message: 'unknown model' } }));
+            res.end(JSON.stringify({ error: { message: `unknown model ${lastGenerationBody.model}` } }));
             return;
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -65,6 +71,11 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && req.url === '/v1/models') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ models: ngenModels, queue: { pending: 0 } }));
+        return;
+    }
+    if (req.method === 'GET' && req.url === '/v1/models?type=image') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ object: 'list', data: cloudModelIds.map((id) => ({ id, type: 'image' })) }));
         return;
     }
     if (req.method === 'POST' && req.url === '/v1/jobs') {
@@ -169,53 +180,94 @@ try {
     const truncatedSidecar = JSON.parse(await fsp.readFile(path.join(svgPath, truncatedMeta), 'utf8'));
     ok(truncatedSidecar.validation.ok === false, 'malformed vector fails loudly with validation metadata');
 
-    // ── nGen dispatch ──────────────────────────────────────────────────────
+    // ── #98: production call shapes route by exact id, never by discovery ──
     previewFailure = false;
-    const fast = await image_generate({ prompt: 'red circle', model: 'z-image', size: '1024x1024', seed: 7, name: 'ngen-fast' });
-    ok(jobsPosted.length === 1 && jobsPosted[0].model === 'z-image', 'nGen id dispatches a job for the nGen model');
-    ok(jobsPosted[0].size === '1024x1024' && jobsPosted[0].seed === 7, 'size and seed pass through verbatim');
+    svg = '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><rect width="640" height="360"/></svg>';
+    const jobsBefore = jobsPosted.length;
+
+    // Blog hero — cloud krea2 via its gateway id (blog/Agents.md §6 shape).
+    await image_generate({ prompt: 'hero', model: 'krea-2-image', aspect_ratio: '16:9', name: 'blog-hero' });
+    ok(lastGenerationBody.model === 'krea-2-image' && lastGenerationBody.aspect_ratio === '16:9', 'blog shape: krea-2-image + aspect_ratio forwarded to the gateway');
+    ok(!('size' in lastGenerationBody), 'blog shape: aspect_ratio suppresses the invented default size');
+    ok(jobsPosted.length === jobsBefore, 'blog shape: no nGen job for the cloud hero model');
+
+    // Older blog shape — explicit size instead of a ratio.
+    await image_generate({ prompt: 'hero legacy', model: 'krea-2-image', size: '1920x1080', name: 'blog-hero-legacy' });
+    ok(lastGenerationBody.model === 'krea-2-image' && lastGenerationBody.size === '1920x1080', 'older blog shape: explicit size forwarded verbatim');
+
+    // Religion plate — the actual collision: bare minimax-h3-image is in BOTH
+    // catalogs and MUST stay cloud at 3840x2160 (religion/visuals shape).
+    await image_generate({ prompt: 'plate', model: 'minimax-h3-image', size: '3840x2160', name: 'religion-plate' });
+    ok(lastGenerationBody.model === 'minimax-h3-image' && lastGenerationBody.size === '3840x2160', 'religion shape: bare minimax-h3-image stays cloud at 4K');
+    ok(jobsPosted.length === jobsBefore, 'religion shape: the colliding cloud id creates no nGen job');
+    const plateSidecarName = fs.readdirSync(path.join(storageRoot, 'images')).find((n) => n.endsWith('_religion-plate.json'));
+    const plateSidecar = JSON.parse(await fsp.readFile(path.join(storageRoot, 'images', plateSidecarName), 'utf8'));
+    ok(plateSidecar.backend === 'gateway', 'religion shape: sidecar records backend gateway');
+
+    // qwen-image i2i — the edit path must stay intact.
+    await image_generate({ prompt: 'edit', model: 'qwen-image', references: ['reference.png'], name: 'qwen-edit' });
+    ok(lastGenerationBody.model === 'qwen-image' && lastGenerationBody.input_references[0].startsWith('data:image/png;base64,'), 'qwen-image i2i: reference bytes forwarded to the gateway');
+
+    // Local variants live under the explicit coolkid- alias.
+    const localMinimax = await image_generate({ prompt: 'local plate', model: 'coolkid-minimax-h3-image', name: 'ngen-minimax' });
+    ok(jobsPosted[0].model === 'minimax-h3-image', 'local alias coolkid-minimax-h3-image dispatches nGen minimax-h3-image');
+    ok(localMinimax.content[0].text.includes('model minimax-h3-image · nGen'), 'local minimax result names the nGen origin');
+    await image_generate({ prompt: 'local hero', model: 'coolkid-krea2', name: 'ngen-krea2' });
+    ok(jobsPosted[1].model === 'krea2', 'local alias coolkid-krea2 dispatches nGen krea2');
+
+    // Fast model + pass-through (via the alias).
+    const fast = await image_generate({ prompt: 'red circle', model: 'coolkid-z-image', size: '1024x1024', seed: 7, name: 'ngen-fast' });
+    ok(jobsPosted[2].model === 'z-image' && jobsPosted[2].size === '1024x1024' && jobsPosted[2].seed === 7, 'z-image alias dispatches with verbatim size and seed');
     ok(fast.isError === false && fast.content[0].text.includes('· nGen'), 'nGen result names the backend origin');
     ok(fast.content[0].text.includes('nGen at dispatch:') && fast.content[0].text.includes('ming-image-0.2-design (resident)'), 'nGen residency state surfaced');
     const fastMetaName = fs.readdirSync(path.join(storageRoot, 'images')).find((n) => n.endsWith('_ngen-fast.json'));
     ok(Boolean(fastMetaName), 'nGen generation wrote its sidecar');
     const fastSidecar = JSON.parse(await fsp.readFile(path.join(storageRoot, 'images', fastMetaName), 'utf8'));
-    ok(fastSidecar.backend === 'ngen' && fastSidecar.ngen?.jobId === 'job-1', 'sidecar records backend and nGen job id');
+    ok(fastSidecar.backend === 'ngen' && fastSidecar.ngen?.jobId === 'job-3', 'sidecar records backend and nGen job id');
     ok(fastSidecar.usage?.seconds === 1.5, 'nGen usage recorded');
     ok(fastSidecar.files.png && fs.existsSync(path.join(storageRoot, fastSidecar.files.png.path)), 'artifact PNG fetched from /files and persisted');
 
     await image_generate({ prompt: 'second', model: 'coolkid-z-image', extra_body: { steps: 4 }, name: 'ngen-alias' });
-    ok(jobsPosted[1].model === 'z-image', 'coolkid- alias normalizes to the nGen id');
-    ok(jobsPosted[1].steps === 4, 'extra_body knobs pass through verbatim');
-    ok(!('size' in jobsPosted[1]) && !('aspect_ratio' in jobsPosted[1]), 'no default size invented for nGen dispatch');
+    ok(jobsPosted[3].model === 'z-image', 'coolkid- alias normalizes to the nGen id');
+    ok(jobsPosted[3].steps === 4, 'extra_body knobs pass through verbatim');
+    ok(!('size' in jobsPosted[3]) && !('aspect_ratio' in jobsPosted[3]), 'no default size invented for nGen dispatch');
+
+    // A bare id that only nGen serves must NOT render locally — it fails at
+    // the gateway with both lists and the alias named (no substitution).
+    await assert.rejects(
+        () => image_generate({ prompt: 'x', model: 'z-image' }),
+        /Gateway image generation failed: 404.*gateway cloud image models: krea-2-image.*"z-image" is served by nGen.*coolkid-z-image/
+    );
 
     ngenBusy = true;
     await assert.rejects(
-        () => image_generate({ prompt: 'third', model: 'z-image' }),
+        () => image_generate({ prompt: 'third', model: 'coolkid-z-image' }),
         /"ming-image-0.2-design" holds the GPU/
     );
     ngenBusy = false;
-    ok(jobsPosted.length === 2, '503 busy is surfaced once — no retry storm');
+    ok(jobsPosted.length === 4, '503 busy is surfaced once — no retry storm');
 
     await assert.rejects(
         () => image_generate({ prompt: 'x', model: 'coolkid-ghost' }),
-        /nGen has no model "ghost" — live list: z-image \(idle\), ming-image-0.2-design \(resident\)/
+        /nGen has no model "ghost" — live list: z-image \(idle\), ming-image-0.2-design \(resident\), krea2 \(idle\), minimax-h3-image \(idle\)/
     );
 
+    const cancelJobId = `job-${jobsPosted.length + 1}`;
     const ac = new AbortController();
-    const cancelPromise = image_generate({ prompt: 'hang forever', model: 'z-image', name: 'ngen-cancel' }, { signal: ac.signal });
+    const cancelPromise = image_generate({ prompt: 'hang forever', model: 'coolkid-z-image', name: 'ngen-cancel' }, { signal: ac.signal });
     setTimeout(() => ac.abort(new Error('test')), 120);
-    await assert.rejects(() => cancelPromise, /cancelled — nGen job job-3 interrupt requested/);
-    ok(jobsDeleted.includes('job-3') && jobStore.get('job-3').state === 'cancelled', 'client abort DELETEs the running nGen job');
+    await assert.rejects(() => cancelPromise, new RegExp(`cancelled — nGen job ${cancelJobId} interrupt requested`));
+    ok(jobsDeleted.includes(cancelJobId) && jobStore.get(cancelJobId).state === 'cancelled', 'client abort DELETEs the running nGen job');
 
     await assert.rejects(
         () => image_generate({ prompt: 'x', model: 'ghost-cloud-model' }),
-        /Gateway image generation failed: 404.*currently serves: z-image \(idle\)/
+        /Gateway image generation failed: 404.*gateway cloud image models.*nGen \(local, /
     );
     svg = '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><rect width="640" height="360"/></svg>';
     await image_generate({ prompt: 'cloud path', model: 'krea-2-image', name: 'cloud-route' });
     ok(lastGenerationBody.model === 'krea-2-image', 'unknown-to-nGen id still routes to the gateway');
 
-    // Service off — dead port, re-init: an explicit nGen model must refuse loudly
+    // Service off — dead port, re-init: cloud must survive, local must refuse
     await init({
         config: {
             gateway: { httpUrl: base, accessKey: null },
@@ -226,6 +278,9 @@ try {
             }
         }
     });
+    const cloudSurvives = await image_generate({ prompt: 'plate down', model: 'minimax-h3-image', size: '3840x2160', name: 'religion-plate-ngen-down' });
+    ok(cloudSurvives.isError === false && lastGenerationBody.model === 'minimax-h3-image', 'nGen down: religion cloud call still succeeds');
+    ok(jobsPosted.length === 5, 'nGen down: cloud call created no nGen job');
     await assert.rejects(
         () => image_generate({ prompt: 'x', model: 'coolkid-z-image' }),
         /nGen service is off/

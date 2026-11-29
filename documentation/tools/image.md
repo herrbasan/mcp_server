@@ -45,21 +45,25 @@ as 4K and custom ratios (e.g. `1920x960`) keep their composition.
 model's declared ratios; when given alongside `size` the explicit resolution
 is preserved and the ratio rides along as metadata.
 
-**Dispatch.** Model ids served by nGen are discovered live per call
-(`GET /v1/models` — never a hardcoded copy) and render locally on COOLKID:
-the tool submits `POST /v1/jobs`, polls to a terminal state (progress
-logged, MCP progress notifications when the client asked for a token),
-fetches the artifact bytes from `/files/...`, and renders them through
-nMedia into the variant set under `images/`. The historical `coolkid-<id>`
-alias is normalized. An explicit alias is a commitment to nGen — an id
-nGen doesn't serve fails against the live list instead of routing a typo
-to a paid cloud model. An unprefixed id nGen serves dispatches locally and
-shadows a same-named cloud entry (`minimax-h3-image`). All other ids keep
-the gateway's `POST /v1/images/generations` cloud routing; the gateway's
-default `imagegen` task applies when `model` is omitted. When a gateway
-call fails, the error names nGen's current model list with residency
-state, so a mistyped local id is obvious. The result text and sidecar
-record the backend (`backend: "ngen" | "gateway"`, plus `ngen.jobId`).
+**Dispatch.** The split is purely lexical (issue #98): bare model ids stay
+on the gateway's cloud routing — **cloud entries own their exact names**,
+so `minimax-h3-image` and `krea-2-image` always reach the paid cloud
+models even though nGen serves same-named/similar checkpoints locally,
+and nGen being down can never block cloud. Local nGen renders on COOLKID
+are addressed explicitly as `coolkid-<service id>`: the tool discovers
+nGen's list live per call (`GET /v1/models` — never a hardcoded copy),
+submits `POST /v1/jobs`, polls to a terminal state (progress logged, MCP
+progress notifications when the client asked for a token), fetches the
+artifact bytes from `/files/...`, and renders them through nMedia into
+the variant set under `images/`. The alias is handled by the tool, not
+by gateway entries, so it survives the gateway's `coolkid-*` retirement.
+A `coolkid-*` id nGen doesn't serve fails against the live list instead
+of routing a typo to a paid cloud model; a bare id that only nGen serves
+fails with the gateway's live cloud list and its `coolkid-` alias named —
+never silently rerendered locally. The gateway's default `imagegen` task
+applies when `model` is omitted. The result text and sidecar record the
+backend (`backend: "ngen" | "gateway"`, plus `ngen.jobId` for local
+renders), so the selected backend is always explicit.
 
 **nGen service behavior.** The one-GPU residency gate locks the card to
 the model with queued/running work: a cross-model submit answers 503
@@ -181,9 +185,10 @@ Cloud — `POST` to the provider, billed per image:
 
 Local — nGen on COOLKID (`agents.image.ngen.baseUrl`, today
 `http://coolkid:8100`), $0, one job at a time, a *different* model refused
-with 503 while another has work queued. Addressed by their nGen service
-ids (the `coolkid-` gateway alias still normalizes); the live list is the
-service's (`GET /v1/models`) — nine models as of 2026-11-29:
+with 503 while another has work queued. Addressed as `coolkid-<service
+id>` — the explicit local alias (issue #98: bare ids stay on the gateway,
+so bare `minimax-h3-image` is the cloud model, not this one). The live
+list is the service's (`GET /v1/models`) — nine models as of 2026-11-29:
 
 | Model id | Notes |
 |---|---|
@@ -192,7 +197,7 @@ service's (`GET /v1/models`) — nine models as of 2026-11-29:
 | `ideogram4` | Caption model: JSON layout prompts, best text rendering; no alpha |
 | `moss-image` | MOSS-Image, JSON layout prompts, 23.5 GB — one-job model |
 | `qwen-image-2.1` | Qwen-Image 2.1, native 2K (32 px grid, max 2752); prose not captions; **only model with real alpha** (needs its RGBA wording); for i2i pass `extra_body: { denoise: 0.45 }` — the engine default 1.0 replaces the latent, so an "edit" without `denoise` is a re-render |
-| `minimax-h3-image` | MiniMax H3 Image, 33B, ~21 s warm at 4 MP; no negative prompt, guidance must be 1; editing is reference conditioning — `references[0]` is `<Picture 1>`, more via `extra_body.reference_images` (16 total), `denoise` stays 1. Shadowed id: also a gateway cloud model — it always dispatches to nGen |
+| `minimax-h3-image` | MiniMax H3 Image, 33B, ~21 s warm at 4 MP; no negative prompt, guidance must be 1; editing is reference conditioning — `references[0]` is `<Picture 1>`, more via `extra_body.reference_images` (16 total), `denoise` stays 1. **Bare `minimax-h3-image` is the CLOUD model** (religion's 3840x2160 plates use it); the local checkpoint is `coolkid-minimax-h3-image` |
 | `alphaanything-t2rgba` | AlphaAnything text→RGBA element generation |
 | `alphaanything-i2rgba` | AlphaAnything image→RGBA: `references[0]` (init_image, PNG) is the element source; the prompt is the element description, wrapped into the extraction instruction automatically — `extra_body.instruction` replaces the wrapping verbatim |
 | `ming-image-0.2-design` | Ming-Image 0.2 Design, native 2048²; minutes-scale renders (verified live 2026-11-29) |

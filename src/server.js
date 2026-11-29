@@ -900,14 +900,15 @@ returned image, so a model returning mixed candidates gets both treatments.
       Generate (or edit, when references is set) an image. Base name:
       YYYYMMDD_HHMM_<slug>. references: storage paths or http(s) URLs for
       image-to-image on editing-capable models. With references and no explicit
-      size/aspect_ratio, no default size is invented. Model ids served by nGen
-      dispatch straight to the COOLKID service (discovered live per call,
-      never a hardcoded list; a busy card names its holder, service-down is
-      reported as service-off, client cancel interrupts the GPU); all other
-      ids route to the gateway's cloud models. Returns the file list plus
-      an inline preview (largest derived variant, or the vector preview).
-      Takes ~2 s (warm z-image) to minutes (cold 2K models) — the tool
-      waits internally.
+      size/aspect_ratio, no default size is invented. Dispatch is lexical
+      (#98): bare ids stay on the gateway's cloud models — cloud entries own
+      their exact names (minimax-h3-image, krea-2-image) even when nGen
+      serves the same checkpoint locally, and nGen-down never blocks cloud;
+      'coolkid-<ngen-id>' is the local alias (live discovery, a busy card
+      names its holder, client cancel interrupts the GPU). Returns the file
+      list plus an inline preview (largest derived variant, or the vector
+      preview). Takes ~2 s (warm z-image) to minutes (cold 2K models) —
+      the tool waits internally.
 
   image.ingest — { source* | sources*, max_dimension?, format?, quality?,
                    region?, upscale?, label? }
