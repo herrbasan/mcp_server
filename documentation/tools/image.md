@@ -1,6 +1,8 @@
 # Image Tools
 
-Image generation via the LLM Gateway with automatic variant rendering into
+Image generation with dual dispatch — nGen's service API for local COOLKID
+models (rewired 2026-11-29, replacing the gateway roundtrip for those ids),
+the LLM Gateway for cloud models — with automatic variant rendering into
 MCP storage. Added 2026-09-25.
 
 > **`image.ingest` is unproven: no tool-returned image has been verified to reach
@@ -43,10 +45,42 @@ as 4K and custom ratios (e.g. `1920x960`) keep their composition.
 model's declared ratios; when given alongside `size` the explicit resolution
 is preserved and the ratio rides along as metadata.
 
-Calls the gateway's `POST /v1/images/generations` (synchronous, model of
-`type: "image"` or the default `imagegen` task when `model` is omitted),
-then renders the result through nMedia into a fixed set of webp sizes, the
-lossless PNG original, and writes everything to storage under `images/`.
+**Dispatch.** Model ids served by nGen are discovered live per call
+(`GET /v1/models` — never a hardcoded copy) and render locally on COOLKID:
+the tool submits `POST /v1/jobs`, polls to a terminal state (progress
+logged, MCP progress notifications when the client asked for a token),
+fetches the artifact bytes from `/files/...`, and renders them through
+nMedia into the variant set under `images/`. The historical `coolkid-<id>`
+alias is normalized. An explicit alias is a commitment to nGen — an id
+nGen doesn't serve fails against the live list instead of routing a typo
+to a paid cloud model. An unprefixed id nGen serves dispatches locally and
+shadows a same-named cloud entry (`minimax-h3-image`). All other ids keep
+the gateway's `POST /v1/images/generations` cloud routing; the gateway's
+default `imagegen` task applies when `model` is omitted. When a gateway
+call fails, the error names nGen's current model list with residency
+state, so a mistyped local id is obvious. The result text and sidecar
+record the backend (`backend: "ngen" | "gateway"`, plus `ngen.jobId`).
+
+**nGen service behavior.** The one-GPU residency gate locks the card to
+the model with queued/running work: a cross-model submit answers 503
+(`activeModel`, `Retry-After`) and is surfaced as guidance naming the
+holder ("retry in ~Ns or switch models") — never retried behind the
+caller's back. An unreachable nGen reports "nGen service is off" and
+stops; there is no fall-through. Jobs are in-memory server-side: a 404
+mid-poll means nGen restarted — resubmit. Client cancellation (MCP
+`notifications/cancelled`) and the 15-minute wall clock DELETE the job,
+so nGen dequeues or interrupts the GPU render itself. nGen params pass
+through verbatim and the engine validates them against the model's own
+capabilities profile (`GET /v1/engines/:model/capabilities`): `size`
+'WxH' must sit on the model's size grid and `aspect_ratio` on its ratio
+set — a 400 names the violated knob; with neither given, the model's own
+`default_size` applies (no default size is invented on this path, unlike
+the gateway path). `references` become `init_image` (first) +
+`reference_images` (rest); nGen requires **PNG data** for `init_image`,
+so pass storage paths (converted to data URIs) rather than http URLs.
+Model-specific knobs ride in `extra_body`, merged into the job params
+verbatim (`negative_prompt`, `steps`, `guidance`, `denoise`, `count`
+1–8, … per the capabilities profile).
 
 **Output naming** — base = `YYYYMMDD_HHMM_<slug>` (local server time; slug
 from `name` or the first 6 prompt words; `-2`, `-3` … on collision):
@@ -118,13 +152,16 @@ knowledge.
 
 **Image-to-image:** `references` accepts storage paths (relative to storage
 root, read and sent as data URIs) or http(s) URLs (passed through; the
-gateway fetches them SSRF-safe). Requires an editing-capable model
-(`capabilities.editing: true` — `qwen-image`, `coolkid-qwen-image-21`,
-`coolkid-minimax-h3-image`, `coolkid-z-image`, `coolkid-krea2`,
-`coolkid-ideogram4`, `coolkid-moss-image`); the gateway 422s otherwise. Storage
+gateway fetches them SSRF-safe). On nGen the references arrive as
+`init_image`/`reference_images` and must be **PNG data** — http URLs only
+work on gateway models. Editing models — on nGen: `z-image`, `krea2`,
+`ideogram4`, `moss-image`, `qwen-image-2.1`, `minimax-h3-image`,
+`alphaanything-i2rgba`; on the gateway: `qwen-image`, `minimax-h3-image` —
+otherwise the gateway 422s / nGen 400s. Storage
 paths in `references` are also recorded in the sidecar's `lineage` array. When
 references are present and neither `size` nor `aspect_ratio` was requested, no
-default pixel size is invented: the reference image defines the canvas. An
+default pixel size is invented: the reference image defines the canvas (gateway
+path) or the model's default applies (nGen path). An
 explicit `size` still passes through verbatim.
 
 **`n` > 1:** each returned image gets its own output set with a `-2`, `-3`
@@ -142,17 +179,23 @@ Cloud — `POST` to the provider, billed per image:
 | `muse-image` | Meta Muse, cheapest (~$0.01); `aspect_ratio` is bucket-collapsed, `size` is honoured |
 | `minimax-h3-image` | MiniMax H3 Image, ~$0.022 (1K) — returns a **URL**, not bytes; `size` must be 655,360–20,000,000 px at 1:3–3:1 and a ratio alongside a `WxH` size is a 400; no `negative_prompt`; edits via `/v1/images/edits` are not wired |
 
-Local — nGen on COOLKID (`http://192.168.0.110:8100/v1`), $0, one job at a time,
-and a *different* model is refused with 503 while another has work queued:
+Local — nGen on COOLKID (`agents.image.ngen.baseUrl`, today
+`http://coolkid:8100`), $0, one job at a time, a *different* model refused
+with 503 while another has work queued. Addressed by their nGen service
+ids (the `coolkid-` gateway alias still normalizes); the live list is the
+service's (`GET /v1/models`) — nine models as of 2026-11-29:
 
 | Model id | Notes |
 |---|---|
-| `coolkid-z-image` | Z-Image Turbo, ~2 s warm; guidance 0.0, steps ~9 |
-| `coolkid-krea2` | Same checkpoint as the cloud Krea 2 Turbo — prompt parity without cost |
-| `coolkid-ideogram4` | Caption model: JSON layout prompts, best text rendering; no alpha |
-| `coolkid-moss-image` | MOSS-Image, JSON layout prompts, 23.5 GB — one-job model |
-| `coolkid-qwen-image-21` | Qwen-Image 2.1, native 2K (32 px grid, max 2752); prose not captions; **only model with real alpha** (needs its RGBA wording); for i2i pass `extra_body: { denoise: 0.45 }` — the engine default 1.0 replaces the latent, so an "edit" without `denoise` is a re-render |
-| `coolkid-minimax-h3-image` | MiniMax H3 Image, 33B, ~21 s warm at 4 MP; no negative prompt, guidance must be 1; editing is reference conditioning — `references[0]` is `<Picture 1>`, more via `extra_body.reference_images` (16 total), `denoise` stays 1 |
+| `z-image` | Z-Image Turbo, ~2 s warm, steps 9 (verified live 2026-11-29) |
+| `krea2` | Same checkpoint as the cloud Krea 2 Turbo — prompt parity without cost |
+| `ideogram4` | Caption model: JSON layout prompts, best text rendering; no alpha |
+| `moss-image` | MOSS-Image, JSON layout prompts, 23.5 GB — one-job model |
+| `qwen-image-2.1` | Qwen-Image 2.1, native 2K (32 px grid, max 2752); prose not captions; **only model with real alpha** (needs its RGBA wording); for i2i pass `extra_body: { denoise: 0.45 }` — the engine default 1.0 replaces the latent, so an "edit" without `denoise` is a re-render |
+| `minimax-h3-image` | MiniMax H3 Image, 33B, ~21 s warm at 4 MP; no negative prompt, guidance must be 1; editing is reference conditioning — `references[0]` is `<Picture 1>`, more via `extra_body.reference_images` (16 total), `denoise` stays 1. Shadowed id: also a gateway cloud model — it always dispatches to nGen |
+| `alphaanything-t2rgba` | AlphaAnything text→RGBA element generation |
+| `alphaanything-i2rgba` | AlphaAnything image→RGBA: `references[0]` (init_image, PNG) is the element source; the prompt is the element description, wrapped into the extraction instruction automatically — `extra_body.instruction` replaces the wrapping verbatim |
+| `ming-image-0.2-design` | Ming-Image 0.2 Design, native 2048²; minutes-scale renders (verified live 2026-11-29) |
 
 ## Config
 
@@ -164,7 +207,10 @@ and a *different* model is refused with 503 while another has work queued:
 | `sizes` | `[1920, 1280, 720, 180]` | Downscale variants (plus implicit `full`) |
 | `quality` | `85` | webp quality for all variants |
 | `timeoutMs` | `300000` | Gateway generation timeout (image gen takes 1–2 min) |
-| `defaultSize` | `1920x1440` | Text-to-image request size when the caller gives neither `size` nor `aspect_ratio`; never injected for reference-based edits |
+| `defaultSize` | `1920x1440` | Gateway-path text-to-image request size when the caller gives neither `size` nor `aspect_ratio`; never injected for reference-based edits, and never injected on the nGen path (each model carries its own `default_size`) |
+| `ngen.baseUrl` | — (required) | nGen service URL (`http://coolkid:8100`); missing → agent refuses to init |
+| `ngen.jobTimeoutMs` | `900000` | Wall clock per nGen render; on overrun the job is DELETEd (GPU interrupt) |
+| `ngen.pollMs` | `1000` | nGen job poll interval |
 
 Gateway HTTP URL + access key come from `config.gateway`; nMedia URL from
 top-level `nMediaUrl`; storage root from `agents.storage.root` (missing →
@@ -172,6 +218,11 @@ agent refuses to init).
 
 ## Dependencies
 
+- **nGen** service API (`/v1/models`, `/v1/jobs`, `/v1/jobs/:id` DELETE,
+  `/files/:model/:name`) via the vendored zero-dependency client
+  `lib/ngen-client/ngen-client.js` (`NgenClient` + typed errors, vendored
+  verbatim from nGen `5a15448`) — local COOLKID renders dispatch here;
+  contract: nGen repo `docs/JOB_API_PLAN.md`.
 - **Gateway** `POST /v1/images/generations` — returns `b64_json` (PNG).
 - **nMedia** `POST /v1/process/image` — base64-in/base64-out, shrink-only
   `max_dimension`, formats jpeg/png/webp/avif/gif. ⚠️ The deployed service

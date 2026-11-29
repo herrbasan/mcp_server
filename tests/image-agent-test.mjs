@@ -13,11 +13,38 @@ await fsp.writeFile(path.join(storageRoot, 'reference.png'), reference);
 let svg = '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><rect width="640" height="360"/></svg>';
 let previewFailure = false;
 let lastGenerationBody = null;
+
+// nGen fixture — the service API the tool now dispatches through
+const ngenModels = [
+    { id: 'z-image', engine: 'comfy', installed: true, modalities: ['image'], resident: false, busy: false },
+    { id: 'ming-image-0.2-design', engine: 'comfy', installed: true, modalities: ['image'], resident: true, busy: false }
+];
+const jobStore = new Map();
+const jobsPosted = [];
+const jobsDeleted = [];
+let ngenBusy = false;
+const busyBody = { error: 'model busy', activeModel: 'ming-image-0.2-design', pendingJobs: 2 };
+// Minimal PNG with a readable IHDR — renderOriginal parses width/height from it.
+const pngBytes = (w, h) => {
+    const buf = Buffer.alloc(28);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+    buf.writeUInt32BE(13, 8);
+    buf.write('IHDR', 12, 'ascii');
+    buf.writeUInt32BE(w, 16);
+    buf.writeUInt32BE(h, 20);
+    return buf;
+};
+
 const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && req.url === '/v1/images/generations') {
         let body = '';
         for await (const chunk of req) body += chunk;
         lastGenerationBody = JSON.parse(body);
+        if (lastGenerationBody.model === 'ghost-cloud-model') {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: { message: 'unknown model' } }));
+            return;
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
             model: 'fixture-vector',
@@ -33,6 +60,60 @@ const server = http.createServer(async (req, res) => {
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ base64: Buffer.from('fixture-webp').toString('base64'), width: 640, height: 360 }));
+        return;
+    }
+    if (req.method === 'GET' && req.url === '/v1/models') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ models: ngenModels, queue: { pending: 0 } }));
+        return;
+    }
+    if (req.method === 'POST' && req.url === '/v1/jobs') {
+        let body = '';
+        for await (const chunk of req) body += chunk;
+        const params = JSON.parse(body);
+        if (ngenBusy) {
+            res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '30' });
+            res.end(JSON.stringify(busyBody));
+            return;
+        }
+        jobsPosted.push(params);
+        const id = `job-${jobsPosted.length}`;
+        jobStore.set(id, { id, model: params.model, state: 'queued', polls: 0, hang: params.prompt === 'hang forever' });
+        res.writeHead(202, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ job: { id, state: 'queued', model: params.model } }));
+        return;
+    }
+    if (req.method === 'GET' && /^\/v1\/jobs\/[^/]+$/.test(req.url)) {
+        const id = req.url.split('/').pop();
+        const job = jobStore.get(id);
+        if (!job) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'unknown job' }));
+            return;
+        }
+        job.polls += 1;
+        const state = job.hang || job.polls < 2 ? 'running' : 'done';
+        job.state = state;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+            job: state === 'done'
+                ? { id, state, usage: { seconds: 1.5 }, artifacts: [{ url: `/files/${job.model}/out.png` }] }
+                : { id, state, progress: { percent: 42 } }
+        }));
+        return;
+    }
+    if (req.method === 'DELETE' && /^\/v1\/jobs\/[^/]+$/.test(req.url)) {
+        const id = req.url.split('/').pop();
+        jobsDeleted.push(id);
+        const job = jobStore.get(id);
+        if (job) job.state = 'cancelled';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ job: { id, state: 'cancelled' } }));
+        return;
+    }
+    if (req.method === 'GET' && /^\/files\//.test(req.url)) {
+        res.writeHead(200, { 'Content-Type': 'image/png' });
+        res.end(pngBytes(1024, 1024));
         return;
     }
     res.writeHead(404).end();
@@ -54,7 +135,7 @@ try {
             nMediaUrl: base,
             agents: {
                 storage: { root: storageRoot },
-                image: { defaultSize: '1920x1440', folder: 'images', sizes: [1280, 180] }
+                image: { defaultSize: '1920x1440', folder: 'images', sizes: [1280, 180], ngen: { baseUrl: base, pollMs: 40, jobTimeoutMs: 5000 } }
             }
         }
     });
@@ -87,6 +168,68 @@ try {
     ok(Boolean(truncatedSvg && truncatedMeta), 'malformed SVG and diagnostic sidecar are preserved');
     const truncatedSidecar = JSON.parse(await fsp.readFile(path.join(svgPath, truncatedMeta), 'utf8'));
     ok(truncatedSidecar.validation.ok === false, 'malformed vector fails loudly with validation metadata');
+
+    // ── nGen dispatch ──────────────────────────────────────────────────────
+    previewFailure = false;
+    const fast = await image_generate({ prompt: 'red circle', model: 'z-image', size: '1024x1024', seed: 7, name: 'ngen-fast' });
+    ok(jobsPosted.length === 1 && jobsPosted[0].model === 'z-image', 'nGen id dispatches a job for the nGen model');
+    ok(jobsPosted[0].size === '1024x1024' && jobsPosted[0].seed === 7, 'size and seed pass through verbatim');
+    ok(fast.isError === false && fast.content[0].text.includes('· nGen'), 'nGen result names the backend origin');
+    ok(fast.content[0].text.includes('nGen at dispatch:') && fast.content[0].text.includes('ming-image-0.2-design (resident)'), 'nGen residency state surfaced');
+    const fastMetaName = fs.readdirSync(path.join(storageRoot, 'images')).find((n) => n.endsWith('_ngen-fast.json'));
+    ok(Boolean(fastMetaName), 'nGen generation wrote its sidecar');
+    const fastSidecar = JSON.parse(await fsp.readFile(path.join(storageRoot, 'images', fastMetaName), 'utf8'));
+    ok(fastSidecar.backend === 'ngen' && fastSidecar.ngen?.jobId === 'job-1', 'sidecar records backend and nGen job id');
+    ok(fastSidecar.usage?.seconds === 1.5, 'nGen usage recorded');
+    ok(fastSidecar.files.png && fs.existsSync(path.join(storageRoot, fastSidecar.files.png.path)), 'artifact PNG fetched from /files and persisted');
+
+    await image_generate({ prompt: 'second', model: 'coolkid-z-image', extra_body: { steps: 4 }, name: 'ngen-alias' });
+    ok(jobsPosted[1].model === 'z-image', 'coolkid- alias normalizes to the nGen id');
+    ok(jobsPosted[1].steps === 4, 'extra_body knobs pass through verbatim');
+    ok(!('size' in jobsPosted[1]) && !('aspect_ratio' in jobsPosted[1]), 'no default size invented for nGen dispatch');
+
+    ngenBusy = true;
+    await assert.rejects(
+        () => image_generate({ prompt: 'third', model: 'z-image' }),
+        /"ming-image-0.2-design" holds the GPU/
+    );
+    ngenBusy = false;
+    ok(jobsPosted.length === 2, '503 busy is surfaced once — no retry storm');
+
+    await assert.rejects(
+        () => image_generate({ prompt: 'x', model: 'coolkid-ghost' }),
+        /nGen has no model "ghost" — live list: z-image \(idle\), ming-image-0.2-design \(resident\)/
+    );
+
+    const ac = new AbortController();
+    const cancelPromise = image_generate({ prompt: 'hang forever', model: 'z-image', name: 'ngen-cancel' }, { signal: ac.signal });
+    setTimeout(() => ac.abort(new Error('test')), 120);
+    await assert.rejects(() => cancelPromise, /cancelled — nGen job job-3 interrupt requested/);
+    ok(jobsDeleted.includes('job-3') && jobStore.get('job-3').state === 'cancelled', 'client abort DELETEs the running nGen job');
+
+    await assert.rejects(
+        () => image_generate({ prompt: 'x', model: 'ghost-cloud-model' }),
+        /Gateway image generation failed: 404.*currently serves: z-image \(idle\)/
+    );
+    svg = '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><rect width="640" height="360"/></svg>';
+    await image_generate({ prompt: 'cloud path', model: 'krea-2-image', name: 'cloud-route' });
+    ok(lastGenerationBody.model === 'krea-2-image', 'unknown-to-nGen id still routes to the gateway');
+
+    // Service off — dead port, re-init: an explicit nGen model must refuse loudly
+    await init({
+        config: {
+            gateway: { httpUrl: base, accessKey: null },
+            nMediaUrl: base,
+            agents: {
+                storage: { root: storageRoot },
+                image: { defaultSize: '1920x1440', folder: 'images', sizes: [1280, 180], ngen: { baseUrl: 'http://127.0.0.1:9', pollMs: 40 } }
+            }
+        }
+    });
+    await assert.rejects(
+        () => image_generate({ prompt: 'x', model: 'coolkid-z-image' }),
+        /nGen service is off/
+    );
 
     console.log(`\n${passed} passed`);
 } finally {

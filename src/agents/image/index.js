@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { getLogger } from '../../utils/logger.js';
+import { NgenClient, ModelBusyError, NotFoundError, NgenError } from '../../../lib/ngen-client/ngen-client.js';
 
 const logger = getLogger();
 
@@ -13,6 +14,10 @@ let sizes;      // [{ name, maxDimension }] — first entry is always the "full"
 let quality;
 let timeoutMs;
 let defaultSize;
+let ngen;                // NgenClient — direct dispatch to the COOLKID service
+let ngenBaseUrl;
+let ngenJobTimeoutMs;
+let ngenPollMs;
 let ingestAllowedRoots = [];
 let ingestMaxSourceBytes = 24 * 1048576;
 let ingestMaxBlockBytes = 4 * 1048576;
@@ -37,8 +42,19 @@ export async function init(context) {
         ...(conf.sizes ?? [1920, 1280, 720, 180]).map(s => ({ name: String(s), maxDimension: s }))
     ];
 
+    // nGen service API — local COOLKID renders dispatch straight to the
+    // service (lib/ngen-client), no gateway roundtrip. The URL is required:
+    // without it the tool cannot discover models, and quietly degrading to
+    // gateway-only would hide the whole local lane.
+    const ngenConf = conf.ngen;
+    if (!ngenConf?.baseUrl) throw new Error('[image] config agents.image.ngen.baseUrl is required (nGen service URL, e.g. http://coolkid:8100)');
+    ngenBaseUrl = ngenConf.baseUrl;
+    ngen = new NgenClient({ baseUrl: ngenBaseUrl });
+    ngenJobTimeoutMs = ngenConf.jobTimeoutMs ?? 900000;
+    ngenPollMs = ngenConf.pollMs ?? 1000;
+
     fs.mkdirSync(path.join(storageRoot, imageDir), { recursive: true });
-    return { status: 'initialized', imageDir, sizes: sizes.map(s => s.name) };
+    return { status: 'initialized', imageDir, sizes: sizes.map(s => s.name), ngen: ngenBaseUrl };
 }
 
 function slugify(text) {
@@ -187,70 +203,242 @@ async function renderOriginal(rawBase64) {
     return { buf: Buffer.from(stripDataUri(data.base64), 'base64'), width: data.width, height: data.height };
 }
 
-export async function image_generate(args) {
+// ── image.generate dispatch ─────────────────────────────────────────────────
+// Two backends, one contract: model ids served by nGen render locally on
+// COOLKID through the service API (lib/ngen-client), everything else keeps
+// the gateway's cloud routing. nGen's model list is discovered live per call —
+// never a hardcoded copy; the service adds and removes models on its own
+// schedule, and residency/busy state is surfaced to the caller.
+
+// nGen models are addressed by their service ids ('z-image'). The historical
+// gateway alias 'coolkid-<id>' is still accepted and normalized. An explicit
+// alias is a commitment to nGen: a typo must fail against the live list, not
+// quietly render on a paid cloud model.
+const NGEN_ALIAS_PREFIX = 'coolkid-';
+
+function ngenCandidate(model) {
+    return model.startsWith(NGEN_ALIAS_PREFIX) ? model.slice(NGEN_ALIAS_PREFIX.length) : model;
+}
+
+function formatNgenModels(models) {
+    return models.map((m) => `${m.id} (${m.busy ? 'busy' : m.resident ? 'resident' : 'idle'})`).join(', ');
+}
+
+async function ngenDiscoverModels() {
+    const res = await ngen.models();
+    return Array.isArray(res?.models) ? res.models : [];
+}
+
+async function routeModel(requestedModel) {
+    if (!requestedModel) return { backend: 'gateway' };
+    const explicit = requestedModel.startsWith(NGEN_ALIAS_PREFIX);
+    const candidate = ngenCandidate(requestedModel);
+    let models;
+    try {
+        models = await ngenDiscoverModels();
+    } catch (err) {
+        if (explicit) throw new Error(`nGen service is off (${ngenBaseUrl}: ${err.message}) — "${requestedModel}" names an nGen model and has no dispatch path`);
+        logger.warn(`[image] nGen unreachable (${err.message}) — routing "${requestedModel}" to the gateway`, null, 'Image');
+        return { backend: 'gateway', ngenDown: true };
+    }
+    // An id nGen serves always dispatches to nGen — the same-named gateway
+    // cloud entry (minimax-h3-image) is deliberately shadowed by the local,
+    // free model of the same weights.
+    if (models.some((m) => m.id === candidate)) return { backend: 'ngen', model: candidate, models };
+    if (explicit) throw new Error(`nGen has no model "${candidate}" — live list: ${formatNgenModels(models)}`);
+    return { backend: 'gateway', models };
+}
+
+// MCP progress notifications carry numbers; nGen progress shape is the
+// engine's own, so pick the common numeric fields and skip the rest.
+function progressPercent(progress) {
+    if (typeof progress === 'number') return progress;
+    if (!progress || typeof progress !== 'object') return null;
+    if (Number.isFinite(progress.percent)) return progress.percent;
+    if (Number.isFinite(progress.value) && Number.isFinite(progress.max) && progress.max > 0) {
+        return (progress.value / progress.max) * 100;
+    }
+    return null;
+}
+
+// Submit to nGen's job API and poll to a terminal state. The residency gate
+// (503 + activeModel) is normal one-GPU service behavior — surfaced as
+// guidance, never retried behind the user's back. Client cancellation and the
+// wall-clock deadline DELETE the job: nGen then dequeues or interrupts the
+// GPU work itself, unlike a caller that merely stops waiting. Jobs are
+// in-memory server-side — a 404 mid-poll means nGen restarted; resubmit.
+async function ngenGenerate(params, ctx) {
+    const model = params.model;
+    let models;
+    try {
+        models = await ngenDiscoverModels();
+    } catch (err) {
+        throw new Error(`nGen service is off (${ngenBaseUrl}: ${err.message}) — local models unavailable`);
+    }
+    if (!models.some((m) => m.id === model)) {
+        throw new Error(`nGen has no model "${model}" — live list: ${formatNgenModels(models)}`);
+    }
+
+    let job;
+    try {
+        ({ job } = await ngen.submit(params));
+    } catch (err) {
+        if (err instanceof ModelBusyError) {
+            const active = err.body?.activeModel ?? 'another model';
+            throw new Error(`nGen is busy: "${model}" can't start — "${active}" holds the GPU. Retry in ~${err.retryAfter}s or switch to "${active}".`);
+        }
+        if (err instanceof NgenError) throw new Error(`nGen dispatch failed (${ngenBaseUrl}: ${err.message})`);
+        throw err;
+    }
+
+    const deadline = Date.now() + ngenJobTimeoutMs;
+    let lastProgress = '';
+    for (;;) {
+        if (ctx?.signal?.aborted) {
+            await ngen.cancel(job.id).catch((err) => logger.warn(`[image] nGen cancel after client abort failed: ${err.message}`, null, 'Image'));
+            throw new Error(`image_generate: cancelled — nGen job ${job.id} interrupt requested (GET /v1/jobs/${job.id} confirms the final state)`);
+        }
+        if (Date.now() > deadline) {
+            await ngen.cancel(job.id).catch((err) => logger.warn(`[image] nGen cancel after deadline failed: ${err.message}`, null, 'Image'));
+            throw new Error(`image_generate: nGen job ${job.id} exceeded ${Math.round(ngenJobTimeoutMs / 1000)}s and was cancelled`);
+        }
+        let current;
+        try {
+            ({ job: current } = await ngen.job(job.id));
+        } catch (err) {
+            if (err instanceof NotFoundError) {
+                throw new Error(`nGen job ${job.id} is gone (404) — the service restarted and dropped its in-memory job list; resubmit`);
+            }
+            if (err instanceof NgenError) throw new Error(`nGen poll failed (${err.message})`);
+            throw err;
+        }
+        const progressText = current.progress == null ? '' : (typeof current.progress === 'string' ? current.progress : JSON.stringify(current.progress));
+        if (progressText !== lastProgress) {
+            lastProgress = progressText;
+            logger.info(`[image] nGen job ${job.id.slice(0, 8)} ${current.state}${progressText ? ` ${progressText}` : ''}`, null, 'Image');
+            const pct = progressPercent(current.progress);
+            if (pct != null) ctx?.progress?.(`nGen ${model}`, Math.round(pct), 100);
+        }
+        if (current.state === 'done') return current;
+        if (current.state === 'error') throw new Error(`nGen job failed: ${current.error ?? 'engine error without a message'}`);
+        if (current.state === 'cancelled') throw new Error('nGen job was cancelled');
+        await new Promise((resolve) => setTimeout(resolve, ngenPollMs));
+    }
+}
+
+export async function image_generate(args, ctx) {
     if (typeof args?.prompt !== 'string' || args.prompt.length === 0) {
         throw new Error('image_generate: "prompt" (non-empty string) is required');
     }
 
-    // 1. Generate via gateway
-    const body = { prompt: args.prompt };
-    if (args.model) body.model = args.model;
-    if (args.size) body.size = args.size;
-    if (args.aspect_ratio) body.aspect_ratio = args.aspect_ratio;
+    const requestedModel = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : null;
+    const route = await routeModel(requestedModel);
     const hasReferences = Array.isArray(args.references) && args.references.length > 0;
-    if (!args.size && !args.aspect_ratio && !hasReferences) body.size = defaultSize;
-    if (args.seed != null) body.seed = args.seed;
-    if (args.extra_body) body.extra_body = args.extra_body;
-    if (hasReferences) {
-        body.input_references = args.references.map(resolveReference);
-    }
+    let slots;
+    let meta;
 
-    const headers = { 'Content-Type': 'application/json' };
-    if (gatewayAccessKey) headers['Authorization'] = `Bearer ${gatewayAccessKey}`;
-
-    logger.info(`[image] Generating: "${args.prompt.slice(0, 80)}"${body.input_references ? ` (${body.input_references.length} refs)` : ''}`, null, 'Image');
-
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-    let gen;
-    try {
-        const res = await fetch(`${gatewayHttp}/v1/images/generations`, {
-            method: 'POST', headers, body: JSON.stringify(body), signal: ctrl.signal
-        });
-        if (!res.ok) {
-            const text = await res.text();
-            throw new Error(`Gateway image generation failed: ${res.status} ${text}`);
+    if (route.backend === 'ngen') {
+        // Params pass through verbatim — the engine validates them against the
+        // model's own profile (size grid, ratio enum, PNG-only init_image) and
+        // a 400 names the violated knob. No default size is invented here:
+        // each model carries its own default_size.
+        const params = { model: route.model, prompt: args.prompt };
+        if (args.size) params.size = args.size;
+        if (args.aspect_ratio) params.aspect_ratio = args.aspect_ratio;
+        if (args.seed != null) params.seed = args.seed;
+        if (hasReferences) {
+            params.init_image = resolveReference(args.references[0]);
+            if (args.references.length > 1) params.reference_images = args.references.slice(1).map(resolveReference);
         }
-        gen = await res.json();
-    } catch (err) {
-        if (err.name === 'AbortError') throw new Error(`image_generate: gateway did not respond within ${timeoutMs / 1000}s`);
-        throw err;
-    } finally {
-        clearTimeout(timer);
+        if (args.extra_body) Object.assign(params, args.extra_body);
+
+        logger.info(`[image] nGen: "${args.prompt.slice(0, 80)}" on ${route.model}${hasReferences ? ` (${args.references.length} refs)` : ''}`, null, 'Image');
+        const done = await ngenGenerate(params, ctx);
+
+        const artifacts = Array.isArray(done.artifacts) ? done.artifacts : [];
+        if (artifacts.length === 0) throw new Error(`image_generate: nGen job ${done.id} finished but carried no artifacts`);
+        slots = [];
+        const failed = [];
+        for (const [idx, artifact] of artifacts.entries()) {
+            if (typeof artifact?.url !== 'string' || !artifact.url) {
+                failed.push(`artifact ${idx + 1} carries no url`);
+                continue;
+            }
+            // The jobs API returns relative /files/... URLs; the sync path
+            // returns absolute ones. Normalize at this boundary.
+            const url = artifact.url.startsWith('/') ? `${ngenBaseUrl}${artifact.url}` : artifact.url;
+            const { b64, mediaType } = await fetchImageBytes(url);
+            slots.push({ raw: b64, mediaType, item: {} });
+        }
+        if (slots.length === 0) {
+            throw new Error(`image_generate: nGen returned ${artifacts.length} artifact(s) but none had a url${failed.length ? `: ${failed.join('; ')}` : ''}`);
+        }
+        meta = { backend: 'ngen', model: route.model, baseUrl: ngenBaseUrl, jobId: done.id, usage: done.usage ?? null, models: route.models, failed };
+    } else {
+        // Gateway cloud path — unchanged behavior. Unknown-model failures now
+        // name what nGen actually serves, so a mistyped local id is obvious.
+        const body = { prompt: args.prompt };
+        if (args.model) body.model = args.model;
+        if (args.size) body.size = args.size;
+        if (args.aspect_ratio) body.aspect_ratio = args.aspect_ratio;
+        if (!args.size && !args.aspect_ratio && !hasReferences) body.size = defaultSize;
+        if (args.seed != null) body.seed = args.seed;
+        if (args.extra_body) body.extra_body = args.extra_body;
+        if (hasReferences) {
+            body.input_references = args.references.map(resolveReference);
+        }
+
+        const headers = { 'Content-Type': 'application/json' };
+        if (gatewayAccessKey) headers['Authorization'] = `Bearer ${gatewayAccessKey}`;
+
+        logger.info(`[image] Generating: "${args.prompt.slice(0, 80)}"${body.input_references ? ` (${body.input_references.length} refs)` : ''}`, null, 'Image');
+
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+        let gen;
+        try {
+            const res = await fetch(`${gatewayHttp}/v1/images/generations`, {
+                method: 'POST', headers, body: JSON.stringify(body), signal: ctrl.signal
+            });
+            if (!res.ok) {
+                const text = await res.text();
+                const ngenNote = route.models?.length
+                    ? ` — nGen (${ngenBaseUrl}) currently serves: ${formatNgenModels(route.models)}`
+                    : (route.ngenDown ? ` — nGen (${ngenBaseUrl}) is unreachable, local models are down too` : '');
+                throw new Error(`Gateway image generation failed: ${res.status} ${text}${ngenNote}`);
+            }
+            gen = await res.json();
+        } catch (err) {
+            if (err.name === 'AbortError') throw new Error(`image_generate: gateway did not respond within ${timeoutMs / 1000}s`);
+            throw err;
+        } finally {
+            clearTimeout(timer);
+        }
+
+        const images = Array.isArray(gen?.data) ? gen.data : [];
+        if (images.length === 0) {
+            throw new Error('image_generate: gateway returned no images');
+        }
+
+        const failed = [];
+        slots = [];
+        for (const [idx, item] of images.entries()) {
+            const slot = await resolveImageSlot(item, idx, failed);
+            if (slot) slots.push(slot);
+        }
+        if (slots.length === 0) {
+            throw new Error(`image_generate: ${images.length} image slot(s) came back but none carried bytes${failed.length > 0 ? ` — upstream: ${failed.join('; ')}` : ''}`);
+        }
+        meta = { backend: 'gateway', model: gen.model ?? args.model ?? null, usage: gen.usage ?? null, models: route.models ?? null, ngenDown: route.ngenDown ?? false, failed };
     }
 
-    const images = Array.isArray(gen?.data) ? gen.data : [];
-    if (images.length === 0) {
-        throw new Error('image_generate: gateway returned no images');
-    }
-
-    const failed = [];
-    const resolved = [];
-    for (const [idx, item] of images.entries()) {
-        const slot = await resolveImageSlot(item, idx, failed);
-        if (slot) resolved.push(slot);
-    }
-    if (resolved.length === 0) {
-        throw new Error(`image_generate: ${images.length} image slot(s) came back but none carried bytes${failed.length > 0 ? ` — upstream: ${failed.join('; ')}` : ''}`);
-    }
-
-    // 2. Render variants + persist, one output set per returned image
+    // Render variants + persist, one output set per returned image
     const slug = slugify(args.name ?? args.prompt);
     const outputs = [];
 
-    for (let idx = 0; idx < resolved.length; idx++) {
-        const { raw, mediaType, item: img } = resolved[idx];
-        const base = uniqueBase(resolved.length > 1 ? `${slug}-${idx + 1}` : slug);
+    for (let idx = 0; idx < slots.length; idx++) {
+        const { raw, mediaType, item: img } = slots[idx];
+        const base = uniqueBase(slots.length > 1 ? `${slug}-${idx + 1}` : slug);
         const dir = path.join(storageRoot, imageDir);
         const files = {};
         let thumb = null;
@@ -262,7 +450,9 @@ export async function image_generate(args) {
                 name: base,
                 created: new Date().toISOString(),
                 prompt: args.prompt,
-                model: gen.model ?? args.model ?? null,
+                model: meta.model,
+                backend: meta.backend,
+                ...(meta.backend === 'ngen' ? { ngen: { baseUrl: meta.baseUrl, jobId: meta.jobId } } : {}),
                 request: {
                     size: args.size ?? null,
                     aspect_ratio: args.aspect_ratio ?? null,
@@ -272,8 +462,8 @@ export async function image_generate(args) {
                 references: args.references ?? [],
                 lineage: (args.references ?? []).filter(r => !/^https?:\/\//i.test(r)),
                 source: { media_type: mediaType, revised_prompt: img.revised_prompt ?? null },
-                usage: gen.usage ?? null,
-                cost: gen.usage?.cost ?? null,
+                usage: meta.usage ?? null,
+                cost: meta.usage?.cost ?? null,
                 ...extra,
                 files
             };
@@ -347,8 +537,9 @@ export async function image_generate(args) {
             .join('\n');
         return `${o.base}\n${fileLines}\n  meta  ${o.sidecar}`;
     });
-    const model = gen.model ?? args.model ?? '(gateway default)';
-    const cost = gen.usage?.cost != null ? ` · cost ${gen.usage.cost}` : '';
+    const model = meta.model ?? '(gateway default)';
+    const cost = meta.usage?.cost != null ? ` · cost ${meta.usage.cost}` : '';
+    const origin = meta.backend === 'ngen' ? ` · nGen ${meta.baseUrl} · job ${meta.jobId.slice(0, 8)}` : '';
     const vectors = outputs.filter(o => o.vector).length;
         const guidance = vectors === outputs.length
         ? 'The .svg is the source of truth — it scales to any size losslessly, so use it wherever the target accepts vectors. The _preview/_thumb webp files are rasters of it for display only (regenerate them at any size with nMedia instead of rescaling these).'
@@ -359,7 +550,10 @@ export async function image_generate(args) {
     const previewWarning = previewFailures.length > 0
         ? `\n\nPreview rendering failed for ${previewFailures.map((o) => o.base).join(', ')}. The generated SVG source and .json sidecar were preserved; the sidecar records the renderer error.`
         : '';
-    const text = `Generated ${outputs.length} image${outputs.length > 1 ? 's' : ''} · model ${model}${cost}\n\n${lines.join('\n\n')}\n\n${guidance} Full prompt, parameters, usage and lineage are in the .json sidecar.${previewWarning}${failed.length > 0 ? `\n\n${failed.length} of ${images.length} upstream slot(s) returned no image: ${failed.join('; ')}` : ''}`;
+    const ngenStatus = meta.backend === 'ngen' && Array.isArray(meta.models) && meta.models.length > 0
+        ? `\n\nnGen at dispatch: ${formatNgenModels(meta.models)} — a busy/resident model holds the one GPU; other models answer 503 until it drains.`
+        : '';
+    const text = `Generated ${outputs.length} image${outputs.length > 1 ? 's' : ''} · model ${model}${origin}${cost}\n\n${lines.join('\n\n')}\n\n${guidance} Full prompt, parameters, usage and lineage are in the .json sidecar.${previewWarning}${ngenStatus}${meta.failed.length > 0 ? `\n\n${meta.failed.length} of ${slots.length} upstream slot(s) returned no image: ${meta.failed.join('; ')}` : ''}`;
 
     const content = [{ type: 'text', text }];
     if (outputs[0].thumb) {

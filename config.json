@@ -56,6 +56,11 @@
       "quality": 85,
       "timeoutMs": 300000,
       "defaultSize": "1920x1440",
+      "ngen": {
+        "baseUrl": "http://coolkid:8100",
+        "jobTimeoutMs": 900000,
+        "pollMs": 1000
+      },
       "ingestRoots": ["D:\\DEV\\mcp_server\\data\\uploads"]
     },
     "chart": {

@@ -867,10 +867,12 @@ it. Supports multiple analysis passes on the same image.
 IMAGE — Image Generation
 ═══════════════════════════════════════════════════════════════
 
-Generate images via the gateway's image models. Results are rendered into
-MCP storage under images/ as webp in five sizes (full, 1920, 1280, 720,
-180), plus the lossless PNG original (<base>_full.png — for platforms
-that reject webp, e.g. YouTube) and a .json sidecar with prompt, model,
+Generate images via nGen's service API (local COOLKID models: live
+discovery per call, job submit + poll, GPU interrupt on cancel) or the
+gateway's cloud models. Results are rendered into MCP storage under
+images/ as webp in five sizes (full, 1920, 1280, 720, 180), plus the
+lossless PNG original (<base>_full.png — for platforms that reject
+webp, e.g. YouTube) and a .json sidecar with prompt, model, backend,
 usage/cost and lineage. The caller copies out whichever sizes it needs.
 
 Vector models (OmniSVG, StarVector) instead yield <base>.svg written
@@ -885,9 +887,14 @@ returned image, so a model returning mixed candidates gets both treatments.
       Generate (or edit, when references is set) an image. Base name:
       YYYYMMDD_HHMM_<slug>. references: storage paths or http(s) URLs for
       image-to-image on editing-capable models. With references and no explicit
-      size/aspect_ratio, no default size is invented. Returns the file list plus
+      size/aspect_ratio, no default size is invented. Model ids served by nGen
+      dispatch straight to the COOLKID service (discovered live per call,
+      never a hardcoded list; a busy card names its holder, service-down is
+      reported as service-off, client cancel interrupts the GPU); all other
+      ids route to the gateway's cloud models. Returns the file list plus
       an inline preview (largest derived variant, or the vector preview).
-      Takes 1-2 minutes — the tool waits internally.
+      Takes ~2 s (warm z-image) to minutes (cold 2K models) — the tool
+      waits internally.
 
   image.ingest — { source* | sources*, max_dimension?, format?, quality?,
                    region?, upscale?, label? }
