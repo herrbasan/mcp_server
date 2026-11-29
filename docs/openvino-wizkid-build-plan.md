@@ -41,7 +41,7 @@ One decision: can **native OpenVINO GenAI** serve **Qwen3-Embedding-4B at F16 on
 5. The ~8 GB F16 IR leaves VRAM headroom on the 16 GB A770 for the target batch/length (unmeasured).
 6. R1 (HF CPU float32, 4B) over the corpus is computable on the conversion host within its box. The two near-8192-token items dominate that cost and are unmeasured.
 7. The five #82 texts and the golden retrieval snippets can be exported from the lab as plain text before shipping (done on the conversion host, not on Wizkid).
-8. nTeligence supports OpenAI-compatible embedding providers and admin Test (per parent). Dimension 2560.
+8. nDeck supports OpenAI-compatible embedding providers and admin Test (per parent). Dimension 2560.
 
 ## Bundle design
 
@@ -226,7 +226,7 @@ Pass criteria, all from `thresholds.json`, machine-evaluated against the precomp
 - `GET /health`: model loaded, device name, dim, uptime, last canary result.
 - Bearer-token authentication from a secret file (no token in the repo); bind to the LAN IP. Single worker, bounded queue, 429 when full.
 - **Canary mandatory:** the fixed #82 inputs are embedded at start and periodically and compared to the stored reference vectors; a failure fails `/health` and the sidecar refuses to serve.
-- Configure the nTeligence provider against Wizkid, run the admin Test, then David's explicit E2E. No production collection is written.
+- Configure the nDeck provider against Wizkid, run the admin Test, then David's explicit E2E. No production collection is written.
 
 ## Rollback and cleanup
 

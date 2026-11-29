@@ -1,6 +1,6 @@
 // Review-UI routes for the nConvert surface.
 //
-// The engine and the artefacts live in nTeligence now, so this module owns only
+// The engine and the artefacts live in nDeck now, so this module owns only
 // what mcp_server still owns: serving the page and accepting an upload. Uploads
 // go through the shared upload handoff writer (src/upload.js) and are handed to
 // the service as an absolute path, deleted once the call returns — the service
@@ -60,7 +60,7 @@ export function initNconvertUi(context, deps) {
                 signal: AbortSignal.timeout(120000)
             });
             if (!upstream.ok) {
-                res.status(upstream.status).json({ error: `nTeligence /files/${req.params[0]} → ${upstream.status}` });
+                res.status(upstream.status).json({ error: `nDeck /files/${req.params[0]} → ${upstream.status}` });
                 return;
             }
             res.setHeader('Content-Type', upstream.headers.get('content-type') ?? 'application/octet-stream');
@@ -72,7 +72,7 @@ export function initNconvertUi(context, deps) {
             // upstream body too, or the engine's socket stays open.
             await pipeline(Readable.fromWeb(upstream.body), res);
         } catch (error) {
-            if (!res.headersSent) res.status(502).json({ error: `nTeligence /files unreachable: ${error.message}` });
+            if (!res.headersSent) res.status(502).json({ error: `nDeck /files unreachable: ${error.message}` });
             else res.destroy(error);
         }
     });

@@ -317,8 +317,8 @@ async function start() {
         }
     });
 
-    // ── nConvert ingest: REST + SSE, proxied to nTeligence ──
-    // The engine, job records and artefacts live in nteligence-server. These
+    // ── nConvert ingest: REST + SSE, proxied to nDeck ──
+    // The engine, job records and artefacts live in ndeck-server. These
     // routes keep the URLs and payload shapes the admin dashboard and the review
     // page already use; nothing here owns state. LAN-trust posture, same as
     // /notepad/ and /storage/.
@@ -927,11 +927,11 @@ returned image, so a model returning mixed candidates gets both treatments.
 
 
 ═══════════════════════════════════════════════════════════════
-NCONVERT — Universal document → Markdown (nTeligence service)
+NCONVERT — Universal document → Markdown (nDeck service)
 ═══════════════════════════════════════════════════════════════
 
-The engine is no longer in this repo. nteligence-server
-(D:\DEV\nTeligence) owns conversion, job records and the artefact
+The engine is no longer in this repo. ndeck-server
+(D:\DEV\nDeck) owns conversion, job records and the artefact
 folders; these tools are thin proxies to it over HTTP and keep their
 names, arguments and response shapes. If the service is down every
 call fails loudly naming the URL — there is no local fallback.
@@ -1005,8 +1005,8 @@ pretending mechanical output is a deep conversion.
   nconvert.verify — { item* }      Refused until the audit lane lands.
   nconvert.summarize — { item* }   Refused until L0 generation lands.
 
-Spec: nTeligence docs/rust-backend-plan.md. Engine: nConvert, linked
-in-process by nteligence-convert-worker (the only process that loads
+Spec: nDeck docs/rust-backend-plan.md. Engine: nConvert, linked
+in-process by ndeck-convert-worker (the only process that loads
 PDFium). The review surface lives here: /nconvert (page), POST
 /nconvert/upload, GET /nconvert/events (SSE) and GET /files/<path>
 (the engine's artefact namespace, proxied). nconvert.capabilities

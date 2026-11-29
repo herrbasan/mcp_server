@@ -701,7 +701,7 @@ state.categories = [];
 
 async function loadCategoryRegistry() {
     try {
-        const res = await callWorkshopTool('storage_read', { path: 'nTeligence/categories.json' });
+        const res = await callWorkshopTool('storage_read', { path: 'nDeck/categories.json' });
         const parsed = typeof res === 'string' ? JSON.parse(res) : res;
         if (Array.isArray(parsed?.categories)) {
             state.categoryRegistry = [...new Set([...DEFAULT_CATEGORY_REGISTRY, ...parsed.categories])];
@@ -712,7 +712,7 @@ async function loadCategoryRegistry() {
 async function persistCategoryRegistry() {
     try {
         await callWorkshopTool('storage_write', {
-            path: 'nTeligence/categories.json',
+            path: 'nDeck/categories.json',
             content: JSON.stringify({
                 version: 1,
                 updatedAt: new Date().toISOString(),
@@ -763,7 +763,7 @@ function addDocumentCategory(rawName) {
 }
 
 function factStorageKey(itemId) {
-    return `nteligence.facts.v8.${itemId}`;
+    return `ndeck.facts.v8.${itemId}`;
 }
 
 const FACT_EXTRACTION_SYSTEM_PROMPT = `You classify documents into canonical categories and extract standalone, atomic factual propositions for a long-term knowledge database (nDB + nVDB).
@@ -1166,7 +1166,7 @@ async function ensureDocumentChatSession(payload) {
 
     const model = TIER_MODELS[ui.privacyTier.value] || 'deepseek-flash-chat';
     const sysPrompt = [
-        `You are the nTeligence Document & Fact Curation Assistant for "${manifest.source}" (item ID: "${manifest.id}", format: ${manifest.format}, ${manifest.layers?.sections?.count ?? 1} sections) in Target "${activeTarget()}".`,
+        `You are the nDeck Document & Fact Curation Assistant for "${manifest.source}" (item ID: "${manifest.id}", format: ${manifest.format}, ${manifest.layers?.sections?.count ?? 1} sections) in Target "${activeTarget()}".`,
         `You have access to the 'workshop' tool dispatcher:`,
         `- To inspect a specific section of this document, call workshop with method="nconvert.fetch" and payload={"item":"${manifest.id}","layer":"document","section":N}.`,
         `- To cross-reference against existing documents in the database, call workshop with method="vdb.search" and payload={"query":"..."}.`,
@@ -1377,7 +1377,7 @@ for (const id of ['tab-btn-document', 'tab-btn-facts', 'tab-btn-original', 'tab-
 // Editable split between Document/Tabs and Chat
 const resizer = $('workspace-resizer');
 if (resizer) {
-    const savedWidth = Number(localStorage.getItem('nteligence.chatWidth'));
+    const savedWidth = Number(localStorage.getItem('ndeck.chatWidth'));
     if (savedWidth >= 260 && savedWidth <= 720) {
         ui.resultPanel.style.setProperty('--chat-width', `${savedWidth}px`);
     }
@@ -1388,7 +1388,7 @@ if (resizer) {
         const onMove = (moveEvent) => {
             const nextWidth = Math.max(260, Math.min(720, window.innerWidth - moveEvent.clientX));
             ui.resultPanel.style.setProperty('--chat-width', `${Math.round(nextWidth)}px`);
-            localStorage.setItem('nteligence.chatWidth', String(Math.round(nextWidth)));
+            localStorage.setItem('ndeck.chatWidth', String(Math.round(nextWidth)));
         };
         const onUp = () => {
             resizer.classList.remove('dragging');

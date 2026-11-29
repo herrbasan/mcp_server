@@ -90,13 +90,13 @@ Model routing is handled by the Gateway. Do not rely on a `models` section in `c
 ### nConvert (universal document ingest)
 
 **The engine is not in this repo.** Conversion, job records and the artefact
-folders belong to `nteligence-server` (`D:\DEV\nTeligence`); the tools below are
+folders belong to `ndeck-server` (`D:\DEV\nDeck`); the tools below are
 an HTTP proxy to it (`agents.nconvert.serviceUrl`, default
 `http://127.0.0.1:3300`) and keep their names, arguments and response shapes.
 The `nConvert/` submodule, its N-API build, the ingest queue and the native
 process pool were removed from mcp_server on 2026-11-11 — do not reintroduce
-them here. Engine spec: `nTeligence/nConvert/docs/SPEC.md`; backend plan:
-`nTeligence/docs/rust-backend-plan.md`.
+them here. Engine spec: `nDeck/nConvert/docs/SPEC.md`; backend plan:
+`nDeck/docs/rust-backend-plan.md`.
 
 Lane status (2026-11-11): **mechanical is live** for every format the engine
 supports — txt/csv/tsv/md (validated passthrough), json/yaml/toml/xml, pdf text,
@@ -130,7 +130,7 @@ An unreachable service is a loud error naming the URL and the start command.
   same-origin for the review UI (the service binds loopback).
 - **Tests**: `npm run test:nconvert` runs `nconvert-service-smoke.mjs` (the MCP
   proxy against a live service) and `nconvert-ux-test.mjs` (page, upload, item
-  payload, `/files` proxy). Both require nTeligence to be running.
+  payload, `/files` proxy). Both require nDeck to be running.
 - Operator doc: `documentation/tools/nconvert.md`; handover:
   `docs/nconvert-handover.md`. The MCP server is nPM service
   `agent_orchestrator` — restart via

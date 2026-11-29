@@ -1,13 +1,13 @@
 # nConvert — current state
 
-**As of 2026-11-11 · engine 0.11.0 runs in `nteligence-server` · NUI UX live-verified**
+**As of 2026-11-11 · engine 0.11.0 runs in `ndeck-server` · NUI UX live-verified**
 
 > **The engine moved (2026-11-11).** Conversion, job records and artefact folders
-> now live in `nteligence-server` (`D:\DEV\nTeligence`); mcp_server keeps only the
+> now live in `ndeck-server` (`D:\DEV\nDeck`); mcp_server keeps only the
 > MCP/HTTP proxy and the `/nconvert` review surface. The `nConvert/` submodule,
 > its N-API build, the ingest queue (`queue.js`) and the native process pool were
 > removed from this repo. Everything below about engine internals describes
-> nTeligence's `nConvert/`; the proxy and UI sections are what this repo owns.
+> nDeck's `nConvert/`; the proxy and UI sections are what this repo owns.
 
 Ingest makes **no cloud calls** in its default configuration: ordinary born-digital
 PDFs are read from glyph geometry without a model, scans by two ONNX models on the
@@ -27,7 +27,7 @@ curl http://127.0.0.1:3300/api/health
 Then over MCP: `nconvert.capabilities` should show `nconvert 0.11.0`, the format
 matrix, `deep.available: false` with its reason, and the `ui` block naming
 `/nconvert`, the upload route, `/nconvert/events` and the `/files` proxy.
-Engine tests and corpus runs belong to nTeligence (`cargo test -p nconvert`,
+Engine tests and corpus runs belong to nDeck (`cargo test -p nconvert`,
 `nConvert/napi/setup.js`).
 `nconvert.items` reports the registry size, not the page size (fixed 2026-11-09).
 
@@ -55,7 +55,7 @@ src/agents/nconvert/
   ui.html / ui.js / ui.css    source harness, live decisions, NUI result preview
 ```
 
-nteligence-server (`D:\DEV\nTeligence`) — engine, jobs and artefacts:
+ndeck-server (`D:\DEV\nDeck`) — engine, jobs and artefacts:
 
 ```
 src/                          axum service: /api/ingest, /api/jobs, /api/items,

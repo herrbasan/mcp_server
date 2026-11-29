@@ -60,7 +60,7 @@ spec is the consequences of doing that safely.
 
 Measured while establishing the above: 101 MB against the old 100 MB cap →
 `413`; 95 MB accepted in 3.8 s (≈25 MB/s, loopback); a 150 MB target needs the
-cap raised in **two** places (this server and `nteligence.toml`) because each is
+cap raised in **two** places (this server and `ndeck.toml`) because each is
 enforced by a different process.
 
 ### Why the existing route is not the answer

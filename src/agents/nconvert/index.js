@@ -1,7 +1,7 @@
-// nConvert tool surface — HTTP proxy to the nTeligence service.
+// nConvert tool surface — HTTP proxy to the nDeck service.
 //
 // The conversion engine, the job records and the artefact folders live in
-// `nteligence-server` (D:\DEV\nTeligence). This file keeps the MCP tool names,
+// `ndeck-server` (D:\DEV\nDeck). This file keeps the MCP tool names,
 // arguments and response envelopes callers already parse, and forwards
 // everything else. Nothing here touches a file, a queue *state machine* or a
 // native binary — the in-repo copy of nConvert and its N-API build are gone on
@@ -80,8 +80,8 @@ export async function serviceCall(method, route, body, { timeoutMs = CALL_TIMEOU
         });
     } catch (error) {
         throw new Error(
-            `nconvert: nTeligence service unreachable at ${serviceUrl} (${method} ${route}) — ${error.message}. ` +
-            'Start it with: cd D:\\DEV\\nTeligence; cargo run -p nteligence-server'
+            `nconvert: nDeck service unreachable at ${serviceUrl} (${method} ${route}) — ${error.message}. ` +
+            'Start it with: cd D:\\DEV\\nDeck; cargo run -p ndeck-server'
         );
     }
     const text = await response.text();
@@ -128,7 +128,7 @@ function ingestArgs(args) {
     }
     if (unknown.length) {
         throw new Error(
-            `nconvert: nTeligence does not accept ${unknown.join(', ')} — it belongs to a lane that ` +
+            `nconvert: nDeck does not accept ${unknown.join(', ')} — it belongs to a lane that ` +
             'has not moved yet. Accepted: ' + INGEST_KEYS.join(', ')
         );
     }

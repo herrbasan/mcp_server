@@ -4,7 +4,7 @@
     "tools": [
         {
             "name": "nconvert_convert",
-            "description": "Ingest one file into a layered artefact under storage 'ingest/'. Produces original.<ext> (provenance copy), document.md (L1 MD-Blocks + conversion frontmatter), meta.json (detection verdict, stats, all warnings), item.json (manifest), and assets/ when the format carries binaries. Conversion runs in the nTeligence service; this tool proxies to it and fails loudly if the service is down. The MECHANICAL lane is live for every supported format. depth 'deep', OCR of scans/standalone images, summary generation and the independent audit are NOT available yet and answer with an explicit refusal — they never degrade silently to mechanical output. Detection is by magic bytes; the extension only breaks ties. Unknown formats, corrupt containers and limit breaches are hard errors carrying the diagnosis. Read the warnings in the response: they mark every absorbed variance. Repeat submits of the same bytes with the same settings reuse the existing item; pass force:true to reconvert.",
+            "description": "Ingest one file into a layered artefact under storage 'ingest/'. Produces original.<ext> (provenance copy), document.md (L1 MD-Blocks + conversion frontmatter), meta.json (detection verdict, stats, all warnings), item.json (manifest), and assets/ when the format carries binaries. Conversion runs in the nDeck service; this tool proxies to it and fails loudly if the service is down. The MECHANICAL lane is live for every supported format. depth 'deep', OCR of scans/standalone images, summary generation and the independent audit are NOT available yet and answer with an explicit refusal — they never degrade silently to mechanical output. Detection is by magic bytes; the extension only breaks ties. Unknown formats, corrupt containers and limit breaches are hard errors carrying the diagnosis. Read the warnings in the response: they mark every absorbed variance. Repeat submits of the same bytes with the same settings reuse the existing item; pass force:true to reconvert.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -104,7 +104,7 @@
         },
         {
             "name": "nconvert_verify",
-            "description": "Independent audit of an already-ingested item — NOT AVAILABLE YET in the nTeligence service: it needs a large-context model through the Gateway, which arrives with Pass 2. Calling it returns an explicit refusal naming that reason; it does not silently degrade.",
+            "description": "Independent audit of an already-ingested item — NOT AVAILABLE YET in the nDeck service: it needs a large-context model through the Gateway, which arrives with Pass 2. Calling it returns an explicit refusal naming that reason; it does not silently degrade.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -117,7 +117,7 @@
         },
         {
             "name": "nconvert_summarize",
-            "description": "Rewrite the L0 retrieval summary of an already-ingested item — NOT AVAILABLE YET in the nTeligence service: it needs the LLM Gateway client and tier routing that arrive with Pass 2. Calling it returns an explicit refusal naming that reason; use nconvert.fetch layer 'document' meanwhile.",
+            "description": "Rewrite the L0 retrieval summary of an already-ingested item — NOT AVAILABLE YET in the nDeck service: it needs the LLM Gateway client and tier routing that arrive with Pass 2. Calling it returns an explicit refusal naming that reason; use nconvert.fetch layer 'document' meanwhile.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

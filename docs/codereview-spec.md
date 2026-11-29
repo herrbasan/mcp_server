@@ -4,7 +4,7 @@
 **Status:** ACTIVE (v2) — Tier-1 digests and sequential multi-round orchestrator loop replaced on 2026-11-13 with direct parallel per-file reviews driven by Tier-0 ranking and hard budgets. Original v1 postmortem retained in §0.
 **Home:** `src/agents/codereview/`
 
-### Measured v2 benchmark (2026-11-13, `D:\DEV\nTeligence`, `r_mwfhuj1b_dgi0`)
+### Measured v2 benchmark (2026-11-13, `D:\DEV\nDeck`, `r_mwfhuj1b_dgi0`)
 
 - Tree: **644 snapshotted text files** (71 JS, 92 Rust, 481 generic); exclusions (`target/`, `_Archive/`, `.git`, `.test-output`, binaries) disclosed.
 - Pipeline: `deepseek-flash-chat`, `maxFiles: 12`, `concurrency: 4`, `maxTokens: 400k` (no Tier-1 digests, no multi-round loop).
@@ -35,7 +35,7 @@ The surrounding architecture nevertheless failed operationally:
 
 ### 0.2 Measured evidence
 
-Reference run: `r_mwfekpnp_bm79`, source `D:\DEV\nTeligence\nConvert`, 2026-11-13.
+Reference run: `r_mwfekpnp_bm79`, source `D:\DEV\nDeck\nConvert`, 2026-11-13.
 
 - Snapshot: **43 text files**, including **24 Rust** files — not a large project.
 - Result: **10 validated Rust findings across 15 reviewed files**, with four digest gaps and explicit incomplete coverage.

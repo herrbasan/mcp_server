@@ -4,12 +4,12 @@ One engine turns any document into a **layered artefact** in a fixed store:
 `storage/ingest/`.
 
 **The engine is not in this repo any more.** Conversion, job records and the
-artefact folders live in `nteligence-server` (`D:\DEV\nTeligence`); the tools
+artefact folders live in `ndeck-server` (`D:\DEV\nDeck`); the tools
 below are an HTTP proxy to it (`agents.nconvert.serviceUrl`, default
 `http://127.0.0.1:3300`). The vendored `nConvert/` submodule, its N-API build,
 the ingest queue and the native process pool were removed from `mcp_server` on
 2026-11-11 — do not reintroduce them here. Engine spec of record:
-`nConvert/docs/SPEC.md`; backend plan: `nTeligence/docs/rust-backend-plan.md`.
+`nConvert/docs/SPEC.md`; backend plan: `nDeck/docs/rust-backend-plan.md`.
 
 Lane status (2026-11-11): **mechanical is live** for every format the engine
 supports. `depth: "deep"`, OCR of scans/standalone images, `nconvert.summarize`
@@ -18,7 +18,7 @@ refuse with a named reason — they never degrade silently to mechanical output.
 
 Engine settings named below (`coverageThreshold`, `chunkPages`,
 `visionPathSegments`, `summary`, `verify`, OCR model paths, …) belong to the
-engine and live with nTeligence; they are not keys in this repo. `agents.nconvert`
+engine and live with nDeck; they are not keys in this repo. `agents.nconvert`
 here holds only `serviceUrl`, `folder`, `maxInputMb`, `maxExpandedMb`, `ignore`,
 `contextEnhancement` and `watch`.
 
@@ -70,8 +70,8 @@ ingest — use the generic `POST /upload` ([upload.md](upload.md)).
 | Limit | Where | Value |
 |---|---|---|
 | Upload body cap | `agents.nconvert.maxInputMb` in this repo's `config.json` | 4096 MB |
-| Engine input cap | `[limits] max_input_mb` in `nteligence.toml` | 4096 MB |
-| Engine ZIP-expansion budget | `[limits] max_expanded_mb` in `nteligence.toml` | 4096 MB |
+| Engine input cap | `[limits] max_input_mb` in `ndeck.toml` | 4096 MB |
+| Engine ZIP-expansion budget | `[limits] max_expanded_mb` in `ndeck.toml` | 4096 MB |
 
 Raising only the first gives a clean conversion error from the engine; raising
 only the second gives `413 {"error":"upload exceeds maxInputMb=…"}` before the
@@ -285,9 +285,9 @@ Pages within a chunk fan out across the engine's worker processes; rendered PNGs
 - Coverage or provider failure falls back per chunk — loudly, never silently.
 - **Renderer:** PDFium (Chrome's engine), dynamically loaded inside the engine's
   convert workers (`nConvert/napi/fetch-pdfium.js` fetches `pdfium.dll`; the path
-  lives in nTeligence's `[convert] pdfium`). PDFium is process-parallel, not
+  lives in nDeck's `[convert] pdfium`). PDFium is process-parallel, not
   thread-parallel: the service runs one conversion per worker process, each with
-  its own reusable binding (`processes` in `nteligence.toml`).
+  its own reusable binding (`processes` in `ndeck.toml`).
 
 Historical full-vision measurement (before conditional vision): 82 pages, ~210–240 s, 9/11 chunks structured, 99.8 % coverage,
 149 headings, 61 figure blocks, 89 table rows — including a specifications table
@@ -387,11 +387,11 @@ usually cannot exceed "medium", and its report says so.
 
 ## Running the service
 
-The engine and its build live in `nteligence-server` (`D:\DEV\nTeligence`):
+The engine and its build live in `ndeck-server` (`D:\DEV\nDeck`):
 
 ```
-cd D:\DEV\nTeligence
-cargo run -p nteligence-server         # binds 127.0.0.1:3300 (nteligence.toml)
+cd D:\DEV\nDeck
+cargo run -p ndeck-server         # binds 127.0.0.1:3300 (ndeck.toml)
 cargo test -p nconvert                 # engine tests + corpus contract
 node nConvert/napi/setup.js            # rebuild the Node addon (print consumes it)
 ```
