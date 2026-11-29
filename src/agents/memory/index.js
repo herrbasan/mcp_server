@@ -907,7 +907,7 @@ export async function memory_forget(args, context) {
 // ── Tool: memory_list ────────────────────────────────────────────────
 
 export async function memory_list(args, context) {
-    const { category, limit, sort } = args;
+    const { category, limit, sort, cursor } = args;
 
     // Fail-fast arg validation
     if (limit !== undefined && (typeof limit !== 'number' || !Number.isInteger(limit) || limit <= 0)) {
@@ -915,6 +915,9 @@ export async function memory_list(args, context) {
     }
     if (sort !== undefined && sort !== 'newest' && sort !== 'oldest') {
         throw new Error(`memory.list: sort must be "newest" or "oldest", got: ${sort}`);
+    }
+    if (cursor !== undefined && (typeof cursor !== 'string' || !cursor)) {
+        throw new Error(`memory.list: cursor must be a non-empty string, got: ${cursor}`);
     }
 
     // Memory IDs are monotonic (getNextId) — ID order IS chronological order.
@@ -927,27 +930,38 @@ export async function memory_list(args, context) {
     const sortSpec = { field: 'id', dir: order === 'oldest' ? 'asc' : 'desc' };
     const fields = ['_id', 'id', 'category', 'confidence', 'description', 'data'];
 
-    const page = await DB.query({ filter, sort: sortSpec, offset: 0, limit: limit ?? MEMORY_PAGE_SIZE, fields });
+    const page = await DB.query({ filter, sort: sortSpec, offset: 0, limit: limit ?? MEMORY_PAGE_SIZE, fields, cursor: cursor ?? null });
     const total = page.total;
     if (!total) {
         return { content: [{ type: 'text', text: 'No memories found. Memory is empty or no match for this category.' }] };
     }
 
-    // No limit: page through everything so the full-list behavior is preserved
-    // without one unbounded response.
+    // Cursor mode (issue #92): caller-driven browsing — return exactly one page
+    // plus the next cursor. Without a cursor the legacy behaviour holds: no
+    // limit pages through everything without one unbounded response.
     let shown = page.results;
-    while (limit === undefined && shown.length < total) {
-        const next = await DB.query({ filter, sort: sortSpec, offset: shown.length, limit: MEMORY_PAGE_SIZE, fields });
-        if (next.results.length === 0) {
-            throw new Error(`memory.list: query returned an empty page at offset ${shown.length} of ${total}`);
+    if (cursor && shown.length === 0) {
+        return { content: [{ type: 'text', text: 'No further memories past this cursor.' }] };
+    }
+    if (!cursor) {
+        while (limit === undefined && shown.length < total) {
+            const next = await DB.query({ filter, sort: sortSpec, offset: shown.length, limit: MEMORY_PAGE_SIZE, fields });
+            if (next.results.length === 0) {
+                throw new Error(`memory.list: query returned an empty page at offset ${shown.length} of ${total}`);
+            }
+            shown = shown.concat(next.results);
         }
-        shown = shown.concat(next.results);
     }
 
     const scope = category ? `category "${category}"` : 'all categories';
-    const truncated = shown.length < total
-        ? `\n\n(${shown.length} of ${total} shown — narrow with category, or raise limit)`
-        : '';
+    let truncated = '';
+    if (shown.length < total) {
+        if (page.next_cursor) {
+            truncated = `\n\n(next cursor: ${page.next_cursor}\npass as "cursor" for the next page — keep the same category/sort; ${shown.length} this page of ${total} total)`;
+        } else if (!cursor) {
+            truncated = `\n\n(${shown.length} of ${total} shown — narrow with category, or raise limit)`;
+        }
+    }
     const header = `${shown.length} memories (${scope}, ${order}-first):`;
 
     const formatted = shown.map(m => {
@@ -1305,5 +1319,147 @@ export async function memory_overview(args, context) {
         lines.push(`\n[Memories after ${map.meta.coverage_cutoff} are not yet mapped — use memory_recall to find recent memories.]`);
     }
 
+    return { content: [{ type: 'text', text: lines.join('\n') }] };
+}
+
+// ── Tools: memory_links + memory_cluster (issue #92) ─────────────────
+//
+// Browsing APIs over the dream map. Recall answers "find something like
+// this"; these answer "what surrounds this". Node ids in the map ARE memory
+// ids; coverage ends at meta.coverage_cutoff (the dream runs every 15 min).
+
+function loadDreamMap() {
+    const mapPath = join(__dirname, '..', '..', '..', 'data', 'dream_map.json');
+    if (!existsSync(mapPath)) {
+        return { content: [{ type: 'text', text: 'No knowledge map available yet. It is generated automatically every 15 minutes, or run dream_generate to create one now.' }] };
+    }
+    return { map: JSON.parse(readFileSync(mapPath, 'utf-8')) };
+}
+
+function shortNodeLabel(n) {
+    return truncate(nodeLabel(n), 120);
+}
+
+function nodeMarkers(n) {
+    return `${n.is_bridge ? ' ★bridge' : ''}${momentumArrow(n.momentum)}`;
+}
+
+function validatePositiveInt(tool, name, value) {
+    if (value !== undefined && (typeof value !== 'number' || !Number.isInteger(value) || value <= 0)) {
+        throw new Error(`${tool}: ${name} must be a positive integer, got: ${value}`);
+    }
+}
+
+export async function memory_links(args, context) {
+    const { id, limit } = args;
+    requireId(id, 'id', 'memory.links');
+    validatePositiveInt('memory.links', 'limit', limit);
+    const cap = limit ?? 40;
+
+    const loaded = loadDreamMap();
+    if (loaded.content) return loaded;
+    const map = loaded.map;
+
+    const node = map.nodes?.find(n => n.id === id);
+    const cutoff = map.meta?.coverage_cutoff || map.meta?.generated_at || 'unknown';
+    if (!node) {
+        return { content: [{ type: 'text', text: `#${id} is not in the dream map (coverage cutoff ${cutoff}). It may be newer than the last dream or no longer mapped — use memory_recall to reach it semantically.` }] };
+    }
+
+    const byId = new Map((map.nodes || []).map(n => [n.id, n]));
+    const clusterName = (n) => map.clusters?.find(c => c.id === n?.cluster_id)?.name || n?.cluster_id || null;
+
+    const lines = [];
+    lines.push(`[#${id}] ${shortNodeLabel(node)}`);
+    lines.push(`state: ${node.state} · score: ${node.score ?? '—'}${node.type ? ` · type: ${node.type}` : ''}${nodeMarkers(node)}`);
+    const cl = clusterName(node);
+    if (cl) lines.push(`cluster: ${cl}`);
+    lines.push('');
+
+    const connIds = Array.isArray(node.connections) ? node.connections : [];
+    if (connIds.length) {
+        const resolved = connIds.map(cid => byId.get(cid)).filter(Boolean)
+            .sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+        const unmapped = connIds.length - resolved.length;
+        lines.push(`Connections (${connIds.length}):`);
+        for (const n of resolved.slice(0, cap)) {
+            const c = clusterName(n);
+            lines.push(`→ #${n.id} [${n.state}${c ? `, ${c}` : ''}] ${shortNodeLabel(n)}`);
+        }
+        if (resolved.length > cap) lines.push(`…and ${resolved.length - cap} more (raise limit)`);
+        if (unmapped > 0) lines.push(`(${unmapped} connected ids not in the map)`);
+        lines.push('');
+    }
+
+    const backlinks = (map.nodes || []).filter(n => n.id !== id && Array.isArray(n.connections) && n.connections.includes(id));
+    if (backlinks.length) {
+        backlinks.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+        lines.push(`Backlinks (${backlinks.length}):`);
+        for (const n of backlinks.slice(0, cap)) {
+            lines.push(`← #${n.id} [${n.state}] ${shortNodeLabel(n)}`);
+        }
+        if (backlinks.length > cap) lines.push(`…and ${backlinks.length - cap} more (raise limit)`);
+        lines.push('');
+    }
+
+    const bridges = (map.bridges || []).filter(b => b.from_id === id || b.to_id === id);
+    if (bridges.length) {
+        lines.push(`Bridges (${bridges.length}):`);
+        for (const b of bridges.slice(0, cap)) {
+            const dir = b.from_id === id ? `→ #${b.to_id}` : `← #${b.from_id}`;
+            lines.push(`${dir}: ${b.reason || '(no reason recorded)'}`);
+        }
+        if (bridges.length > cap) lines.push(`…and ${bridges.length - cap} more (raise limit)`);
+        lines.push('');
+    }
+
+    lines.push(`(map coverage cutoff: ${cutoff})`);
+    return { content: [{ type: 'text', text: lines.join('\n').replace(/\n+$/, '') }] };
+}
+
+export async function memory_cluster(args, context) {
+    const { cluster, limit, offset, sort } = args;
+    if (typeof cluster !== 'string' || !cluster.trim()) {
+        throw new Error(`memory.cluster: cluster must be a cluster name or id (from memory.overview), got: ${cluster}`);
+    }
+    validatePositiveInt('memory.cluster', 'limit', limit);
+    if (offset !== undefined && (typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0)) {
+        throw new Error(`memory.cluster: offset must be a non-negative integer, got: ${offset}`);
+    }
+    if (sort !== undefined && sort !== 'score' && sort !== 'newest' && sort !== 'oldest') {
+        throw new Error(`memory.cluster: sort must be "score", "newest" or "oldest", got: ${sort}`);
+    }
+
+    const loaded = loadDreamMap();
+    if (loaded.content) return loaded;
+    const map = loaded.map;
+
+    const needle = cluster.trim().toLowerCase();
+    const c = (map.clusters || []).find(x => (x.id || '').toLowerCase() === needle || (x.name || '').toLowerCase() === needle);
+    if (!c) {
+        const names = (map.clusters || []).map(x => x.name).slice(0, 25).join(', ');
+        const more = (map.clusters?.length || 0) > 25 ? ' …' : '';
+        return { content: [{ type: 'text', text: `Unknown cluster "${cluster}". Known clusters: ${names}${more}` }], isError: true };
+    }
+
+    const members = (map.nodes || []).filter(n => n.cluster_id === c.id);
+    const order = sort ?? 'score';
+    if (order === 'score') members.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+    else if (order === 'newest') members.sort((a, b) => b.id - a.id);
+    else members.sort((a, b) => a.id - b.id);
+
+    const start = offset ?? 0;
+    const size = limit ?? 50;
+    const page = members.slice(start, start + size);
+
+    const lines = [`[${c.name}] ${members.length} nodes (hub: #${c.hub_id})` + (page.length ? ` — showing ${start + 1}–${start + page.length} (${order}-first)` : ' — empty page')];
+    if (c.desc) lines.push(truncate(c.desc, 200));
+    lines.push('');
+    for (const n of page) {
+        lines.push(`[#${n.id}] (${n.state}) ${shortNodeLabel(n)} (score:${n.score?.toFixed(2) ?? '—'})${nodeMarkers(n)}`);
+    }
+    if (start + page.length < members.length) {
+        lines.push(`\n(${members.length - start - page.length} more — offset: ${start + page.length} for the next page)`);
+    }
     return { content: [{ type: 'text', text: lines.join('\n') }] };
 }

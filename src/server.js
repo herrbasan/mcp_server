@@ -527,7 +527,7 @@ Memory scopes:
   /memories/session/   — Session memory: this conversation only. Store task plans, in-progress state.
   /memories/repo/      — Repository memory: scoped to this workspace. Store build commands, conventions.
 
-  memory.overview — { format?: "summary"|"full" }
+  memory.overview — { format?: "clusters"|"summary"|"full" }
       ⚠️ CALL THIS FIRST. Shows the Memory Map: clusters, bridges, top nodes,
       wildcards, and the recall directive. Quick orientation before any task.
 
@@ -554,10 +554,22 @@ Memory scopes:
   memory.update — { id*, description?, category?, confidence?, data? }
       Edit an existing memory. Only provide the fields you want to change.
 
-  memory.list — { category?, limit?, sort? }
+  memory.list — { category?, limit?, sort?, cursor? }
       Browse memories chronologically (IDs are monotonic — ID order is time
-      order). newest-first by default; limit for the recent tail. Returns
-      ID + description + category only, never full data payloads.
+      order). newest-first by default; limit for the recent tail. When the
+      response carries a next cursor, pass it back as cursor to page deeper
+      (keep category/sort identical). Returns ID + description + category
+      only, never full data payloads.
+
+  memory.links — { id*, limit? }
+      The dream map's structure around one memory: its cluster, connections,
+      backlinks, and cross-cluster bridges with the dreamer's rationale.
+      Coverage ends at the last dream — newer memories aren't mapped yet.
+
+  memory.cluster — { cluster*, limit?, offset?, sort? }
+      Page through the member memories of a named cluster (names from
+      memory.overview). sort: 'score' (dreamer priority, default), 'newest'
+      or 'oldest'.
 
   memory.forget — { id* }
       Delete a memory. Use for outdated, incorrect, or superseded memories.
@@ -1546,6 +1558,7 @@ IMPORTANT RULES
         "memory.store": "memory_store", "memory.recall": "memory_recall", "memory.get": "memory_get",
         "memory.update": "memory_update", "memory.list": "memory_list", "memory.forget": "memory_forget",
         "memory.overview": "memory_overview",
+        "memory.links": "memory_links", "memory.cluster": "memory_cluster",
         "memory.embed_heal": "memory_embed_heal",
         "memory.dream_generate": "dream_generate", "memory.dream_status": "dream_status", "memory.dream_inject": "dream_inject",
 

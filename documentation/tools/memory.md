@@ -83,7 +83,8 @@ is time order**. `data` is optional extended content, visible only via
 ## Tools — memory agent
 
 Exposed as `memory.store`, `memory.recall`, `memory.get`, `memory.forget`,
-`memory.list`, `memory.update`, `memory.overview`, `memory.embed_heal`
+`memory.list`, `memory.update`, `memory.overview`, `memory.links`,
+`memory.cluster`, `memory.embed_heal`
 (legacy names `memory_store`… also work via the server's compact→legacy map).
 
 | Tool | Args | Notes |
@@ -92,8 +93,10 @@ Exposed as `memory.store`, `memory.recall`, `memory.get`, `memory.forget`,
 | `memory.recall` | `query*`, `limit?` (default 5), `category?`, `search?` | Hybrid search, see below. `search` selects layers for one request (same keys as `vdb.search`); the reply's first line names the mode that ran. |
 | `memory.get` | `id*` | Full memory incl. `data` payload. `#123` and `"123"` both accepted. |
 | `memory.forget` | `id*` | Soft-delete in nDB (tombstone) + vector removed from nVDB + flush both. |
-| `memory.list` | `category?`, `limit?` (positive int), `sort?` `newest\|oldest` | Filtering, sort and limit run in Rust (`POST /query`, filter `id: {$exists: true}` keeps out the `_meta` doc); without `limit` it pages 1000 at a time. Returns id+description+category only, never `data`. |
+| `memory.list` | `category?`, `limit?` (positive int), `sort?` `newest\|oldest`, `cursor?` | Filtering, sort and limit run in Rust (`POST /query`, filter `id: {$exists: true}` keeps out the `_meta` doc); without `limit` it pages 1000 at a time. Partial pages carry an opaque `next cursor` — pass it back as `cursor` (same category/sort) to page deeper; cursor paging is a v3 (RAM-first) nDB contract. Returns id+description+category only, never `data`. |
 | `memory.update` | `id*`, then any of `description/category/confidence/data` | Prefer over forget+store (keeps ID history). All field changes go out as **one atomic `PATCH`** (single journal record; a failing path aborts the batch). Re-embeds detached if description or data changed. `data: null` removes the field. Timestamp refreshed. |
+| `memory.links` | `id*`, `limit?` (per list, default 40) | Dream-map browsing (issue #92): the node's cluster, its recorded `connections` (score-desc, resolved to state/cluster/summary), computed backlinks, and cross-cluster `bridges` with the dreamer's `reason`. Node ids in the map ARE memory ids; coverage ends at `meta.coverage_cutoff` — unmapped ids answer with the cutoff and a recall pointer. Read-only over `data/dream_map.json`. |
+| `memory.cluster` | `cluster*` (name or id), `limit?` (default 50), `offset?`, `sort?` `score\|newest\|oldest` (default `score`) | Enumerates a dream-map cluster's member memories with state/score/★bridge/↗ markers, paged by `offset`. Unknown names fail with the known cluster list (`isError`). Read-only over `data/dream_map.json`. |
 | `memory.overview` | `format?` `clusters\|summary\|full` (default `summary`) | Renders `data/dream_map.json`; also triggers background embed self-heal (rate-limited 1 pass/min, 10 embeds/pass) when pending memories exist. |
 | `memory.embed_heal` | `batchLimit?` (default 50) | Force re-embedding of memories stuck at `embedStatus: 'pending'`. Stops at first failure. |
 

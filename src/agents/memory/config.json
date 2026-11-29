@@ -55,14 +55,41 @@
         },
         {
             "name": "memory_list",
-            "description": "Browse stored memories chronologically (IDs are monotonic — ID order is time order). Newest-first by default; use limit for the recent tail. Returns ID + description + category only, never full data payloads.",
+            "description": "Browse stored memories chronologically (IDs are monotonic — ID order is time order). Newest-first by default; use limit for the recent tail. When a response carries a next cursor, pass it back as cursor to page deeper — keep the same category/sort. Returns ID + description + category only, never full data payloads.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "category": { "type": "string", "description": "Filter to a specific domain tag" },
                     "limit": { "type": "number", "description": "Max entries to return (e.g. 10 for the session-start ritual)" },
-                    "sort": { "type": "string", "enum": ["newest", "oldest"], "description": "Order by ID. Default: newest" }
+                    "sort": { "type": "string", "enum": ["newest", "oldest"], "description": "Order by ID. Default: newest" },
+                    "cursor": { "type": "string", "description": "Opaque next-page token from a previous memory.list response. Keep category/sort identical while paging." }
                 }
+            }
+        },
+        {
+            "name": "memory_links",
+            "description": "Show the dream map's structure around one memory: its cluster, the connections the dreamer recorded, backlinks from other nodes, and cross-cluster bridges with their rationale. Node ids in the map are memory ids. Coverage ends at the last dream (every ~15 min) — newer memories are not mapped yet; use memory_recall for those.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "number", "description": "Memory ID to inspect" },
+                    "limit": { "type": "number", "description": "Max entries per list (connections/backlinks/bridges, default 40)" }
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "memory_cluster",
+            "description": "Enumerate the member memories of a dream-map cluster. Use memory.overview to discover cluster names. Members are paged with the dreamer's state/score markers; sort: 'score' (dreamer priority, default), 'newest' or 'oldest' by ID.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cluster": { "type": "string", "description": "Cluster name or id (from memory.overview)" },
+                    "limit": { "type": "number", "description": "Page size (default 50)" },
+                    "offset": { "type": "number", "description": "Skip this many members (use the offset the previous page reported)" },
+                    "sort": { "type": "string", "enum": ["score", "newest", "oldest"], "description": "Member order. Default: score" }
+                },
+                "required": ["cluster"]
             }
         },
         {
