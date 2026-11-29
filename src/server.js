@@ -1053,11 +1053,13 @@ for display.
 
 The spec format is NOT guessable. Call chart.guide before writing one.
 
-  chart.guide — { example? }
+  chart.guide — { example?, icons?, fonts? }
       The authoring contract: types (flow, tree, timeline, steps,
       cycle, stack, list, table, matrix, bars, layout), fields, tones,
       and the things that are rejected. With "example", returns one
-      complete working spec verbatim instead.
+      complete working spec verbatim instead. "icons" searches the
+      bundled icon names; "fonts" lists installed faces (exact weight
+      only — no substitution).
 
   chart.render — { spec* | specPath*, name?, theme?, style?, preview? }
       Audit, render, write. A spec that overlaps, leaves the canvas or
@@ -1067,6 +1069,17 @@ The spec format is NOT guessable. Call chart.guide before writing one.
       they separate a valid diagram from a good one. theme (light|dark)
       affects the preview raster only; the SVG always carries both.
       specPath re-renders an earlier sidecar after editing it.
+
+  chart.svg — { spec* | specPath*, name?, theme?, preview?, acceptFontChange? }
+      The freeform surface. Two shapes: { type:"freeform", elements,
+      viewBox | fit } for authored vector markup with theme classes,
+      and { type:"wordmark", font, runs } for a lockup with mixed
+      weights/sizes on one baseline. outline converts type to <path>
+      with real font metrics, so the file has no runtime font
+      dependency and still flips light/dark. Paint comes from theme
+      classes only (a literal colour is refused); a missing family,
+      weight or glyph fails with the reason named. Writes svg + a
+      resolved sidecar that re-renders byte-identically.
       style: 'sketch' redraws the shapes hand-drawn (wobbled geometry,
       faint retrace) — no image model involved; the words stay vector.
 
@@ -1597,7 +1610,7 @@ IMPORTANT RULES
 
         "image.generate": "image_generate", "image.ingest": "image_ingest",
 
-        "chart.guide": "chart_guide", "chart.render": "chart_render",
+        "chart.guide": "chart_guide", "chart.render": "chart_render", "chart.svg": "chart_svg",
         "print.render": "print_render", "print.preview": "print_preview",
 
         "nconvert.convert": "nconvert_convert", "nconvert.capabilities": "nconvert_capabilities",

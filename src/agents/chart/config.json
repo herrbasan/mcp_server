@@ -9,8 +9,25 @@
                 "type": "object",
                 "properties": {
                     "example": { "type": "string", "description": "Name of a bundled example spec to return verbatim (e.g. 'flow-gateway', 'table-comparison', 'steps-ramp', 'board-architecture'). Omit to get the contract plus the list of available example names." },
-                    "icons": { "type": "string", "description": "Search the 2,191 bundled Material icon names by substring (e.g. 'storage', 'hub', 'lock'). Returns up to 40 matching icon names." }
+                    "icons": { "type": "string", "description": "Search the 2,191 bundled Material icon names by substring (e.g. 'storage', 'hub', 'lock'). Returns up to 40 matching icon names." },
+                    "fonts": { "type": "string", "description": "List installed font faces whose family matches this substring (empty string lists all). Each row is family, weight, italic flag, file and kerning availability." }
                 }
+            }
+        },
+        {
+            "name": "chart_svg",
+            "description": "Render a freeform SVG document or a typographic wordmark to a dual-theme SVG in MCP storage. Two document shapes: { type:'freeform', elements, viewBox | fit } for authored vector markup with theme classes, and { type:'wordmark', font, runs } for a lockup with mixed weights/sizes on one baseline. Outlining converts type to <path> with real font metrics, so the file has no runtime font dependency and still flips light/dark. Paint comes from theme classes only — a literal colour is refused. A missing font family, weight or glyph fails with the reason named; there is no fallback family. Writes the svg plus a resolved .json sidecar that re-renders byte-identically and refuses a font file that changed underneath it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "spec": { "type": "object", "description": "The freeform or wordmark document as an object. Required unless specPath is given. See chart_guide and docs/FREEFORM.md." },
+                    "specPath": { "type": "string", "description": "Storage path of an earlier sidecar (charts/<base>.json). Loaded and rendered; `spec` wins if both are given." },
+                    "name": { "type": "string", "description": "Optional slug for the file base name. Defaults to the spec title, else 'freeform'." },
+                    "theme": { "type": "string", "enum": ["dark", "light"], "description": "Theme for the preview raster only. The SVG itself always carries both themes." },
+                    "preview": { "type": "boolean", "description": "Render a preview raster (webp) alongside the SVG. Default true." },
+                    "acceptFontChange": { "type": "boolean", "description": "When re-rendering a sidecar whose recorded font file changed (sha256 mismatch), re-outline against the new file and rewrite the sidecar. Without it the mismatch is an error." }
+                },
+                "required": []
             }
         },
         {

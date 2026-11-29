@@ -10,6 +10,7 @@
         "test:nconvert": "node tests/nconvert-service-smoke.mjs && node tests/nconvert-ux-test.mjs",
         "test:upload": "node tests/upload-smoke.mjs",
         "test:print": "node tests/print-agent-smoke.mjs",
+        "test:chart": "node tests/chart-smoke.mjs",
         "test:codereview": "node tests/codereview-agent-test.mjs",
         "test:stylereview": "node tests/stylereview-agent-test.mjs",
         "test:embed": "node tests/embed-client-guard.test.mjs",

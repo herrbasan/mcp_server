@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { init, chart_guide, chart_render } from '../src/agents/chart/index.js';
+import { init, chart_guide, chart_render, chart_svg } from '../src/agents/chart/index.js';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'chart-agent-'));
 const chartDir = path.join(root, 'charts');
@@ -102,6 +102,41 @@ try {
 } catch (err) {
     expect('unknown frame is rejected', /frame/.test(err.message), err.message.split('\n')[0]);
 }
+
+// ── Freeform / wordmark: the second surface ─────────────────────────────────
+// Zero runtime font dependency, and a missing face is refused before anything
+// is written.
+const wordmark = await chart_svg({
+    spec: { type: 'wordmark', font: 'Open Sans', size: 96, runs: [{ text: 'n', weight: 300 }, { text: '000', weight: 700 }] },
+    name: 'wordmark',
+    preview: false
+});
+const wmSvg = readSvg(wordmark.content[0].text).svg;
+expect('chart_svg outlines the wordmark', wordmark.isError === false && !/<text/.test(wmSvg) && /<path/.test(wmSvg));
+expect('chart_svg records both faces in the sidecar', (readSpec(wordmark.content[0].text).faces ?? []).length === 2);
+
+const wmAgain = await chart_svg({
+    specPath: wordmark.content[0].text.match(/spec\s+(charts\/\S+\.json)/)[1],
+    name: 'wordmark-2',
+    preview: false
+});
+expect('chart_svg sidecar re-renders identically', readSvg(wmAgain.content[0].text).svg === wmSvg);
+
+const missing = await chart_svg({ spec: { type: 'wordmark', font: 'Nonexistent', runs: [{ text: 'a' }] }, preview: false });
+expect('chart_svg refuses an unknown face', missing.isError === true && /no face for/.test(missing.content[0].text));
+
+const markup = await chart_svg({
+    spec: {
+        type: 'freeform',
+        outline: true,
+        font: 'Open Sans',
+        viewBox: [0, 0, 400, 120],
+        elements: "<g class='nc-ink'><rect x='20' y='20' width='360' height='80'/><text x='40' y='80' font-size='36' font-weight='700'>Aurora</text></g>"
+    },
+    name: 'freeform',
+    preview: false
+});
+expect('chart_svg outlines freeform text', markup.isError === false && !/<text/.test(readSvg(markup.content[0].text).svg));
 
 console.log('files:', fs.readdirSync(chartDir).sort().join(', '));
 
