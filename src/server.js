@@ -656,11 +656,12 @@ CONTENT MODES (used by browser.content, browser.click, browser.fill):
   browser.wait — { sessionId*, selectors?, text?, urlPattern?, condition?, timeout? }
       Wait for a condition on the page before proceeding.
 
-  browser.research — ALIAS of research.topic. Same tool, same handler, no
-      difference in depth. { query*, engines?: ["google"|"duckduckgo"], max_pages? }
+    browser.research — ALIAS of research.topic. Same tool, same handler, no
+      difference in depth. { query*, engines?: ["google"|"bing"|"duckduckgo"], max_pages? }
       The name exists under browser.* only because that is where a caller looks
-      for "search the web". Prefer research.topic. Engines are google and
-      duckduckgo; anything else is rejected.
+      for "search the web". Prefer research.topic. All three engines run in
+      parallel by default; an engine that hits a bot challenge is reported in the
+      result instead of silently returning zero hits.
 
 
 ═══════════════════════════════════════════════════════════════

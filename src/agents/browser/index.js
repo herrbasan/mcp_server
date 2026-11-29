@@ -141,6 +141,95 @@ async function closeLeftoverTabs(b, reason) {
     }
 }
 
+// DuckDuckGo answers the headless UA with a bot challenge while the very same
+// profile in a headed window returns results — the only difference is the literal
+// "HeadlessChrome" product token (probed 2026-11-27: webdriver false, 5 plugins,
+// same engine version, same profile; UA token alone → 10 results, no modal).
+//
+// Evading bot detection is deliberate and allowed. The constraint is
+// self-consistency, not permission: only the product token changes, while
+// version, platform, architecture, bitness and platform version are read off the
+// running engine, so nothing here contradicts the TLS/JS fingerprint (the
+// stale-version claim that tripped Cloudflare, 2026-09-26).
+let headlessIdentityBrowser = null;
+let headlessIdentityPromise = null;
+
+async function readHeadlessIdentity(b) {
+    const ua = await b.userAgent();
+    if (!ua.includes('HeadlessChrome')) return null;
+
+    const probe = await b.newPage();
+    try {
+        // navigator.userAgentData is null outside a secure context, so one https
+        // hop is needed to read what the engine actually reports.
+        await probe.goto('https://example.com', { waitUntil: 'domcontentloaded', timeout: 10000 });
+
+        const hi = await probe.evaluate(async () => {
+            const d = navigator.userAgentData;
+            if (!d) return null;
+            const high = await d.getHighEntropyValues([
+                'platformVersion', 'architecture', 'bitness', 'model', 'wow64', 'uaFullVersion', 'fullVersionList'
+            ]);
+            return { brands: d.brands, mobile: d.mobile, platform: d.platform, ...high };
+        });
+
+        const userAgent = ua.replace('HeadlessChrome/', 'Chrome/');
+        if (!hi) {
+            log('UA-CH unavailable — aligning the UA product token only');
+            return { userAgent, metadata: null };
+        }
+
+        const major = hi.brands.find(brand => brand.brand === 'Chromium')?.version
+            ?? (ua.match(/Chrome\/(\d+)/) || [])[1];
+        const fullVersion = hi.uaFullVersion ?? `${major}.0.0.0`;
+
+        return {
+            userAgent,
+            metadata: {
+                brands: [
+                    { brand: 'Not_A Brand', version: '24' },
+                    { brand: 'Chromium', version: major },
+                    { brand: 'Google Chrome', version: major }
+                ],
+                fullVersionList: [
+                    { brand: 'Not_A Brand', version: '24.0.0.0' },
+                    { brand: 'Chromium', version: hi.fullVersionList?.find(brand => brand.brand === 'Chromium')?.version ?? fullVersion },
+                    { brand: 'Google Chrome', version: fullVersion }
+                ],
+                platform: hi.platform,
+                platformVersion: hi.platformVersion,
+                architecture: hi.architecture,
+                model: hi.model,
+                mobile: hi.mobile,
+                bitness: hi.bitness,
+                wow64: hi.wow64
+            }
+        };
+    } catch (err) {
+        log(`UA-CH probe failed (${err.message}) — aligning the UA product token only`);
+        return { userAgent: ua.replace('HeadlessChrome/', 'Chrome/'), metadata: null };
+    } finally {
+        await probe.close().catch(() => {});
+    }
+}
+
+async function applyHeadlessIdentity(page) {
+    const b = page.browser();
+    if (headlessIdentityBrowser !== b) {
+        headlessIdentityBrowser = b;
+        headlessIdentityPromise = readHeadlessIdentity(b)
+            .catch(err => { log(`Headless identity unavailable: ${err.message}`); return null; });
+    }
+
+    const identity = await headlessIdentityPromise;
+    if (!identity) return null;
+
+    if (identity.metadata) await page.setUserAgent(identity.userAgent, identity.metadata);
+    else await page.setUserAgent(identity.userAgent);
+
+    return identity.userAgent;
+}
+
 async function initBrowser() {
     if (!browser) {
         const debugUrl = `http://localhost:${DEBUGGING_PORT}`;
@@ -275,14 +364,21 @@ export async function init(context) {
             const b = await getBrowser();
             const page = await b.newPage();
             const pageId = Math.random().toString(36).substring(2, 8);
-            
+
             // Track the page
             activePages.add(page);
             log(`New page opened [${pageId}], total active: ${activePages.size}`);
-            
-            // Viewport only — no UA/Accept-Language spoofing. The stale
-            // Chrome/120 claim under a newer engine was a stronger bot signal
-            // than the untouched defaults (Cloudflare, DeepSeek 2026-09-26).
+
+            // Must precede the first navigation: the UA is claimed on the request.
+            await applyHeadlessIdentity(page);
+
+            // The UA is aligned in applyHeadlessIdentity() above; anything a caller
+            // passes here still wins. Evading bot detection is fair game — the
+            // only hard rule is that the claims must not contradict each other.
+            // A stale UA (Chrome/120 under a 146 engine) disagrees with the
+            // TLS/JS fingerprint and gets you flagged harder than the honest
+            // default (Cloudflare, DeepSeek 2026-09-26). Whatever is claimed must
+            // be what the engine actually is.
             await page.setViewport(defaultViewport);
             
             let isClosed = false;
@@ -655,6 +751,7 @@ export async function browser_session_create(args, context) {
         // Use the shared headless browser
         const b = await getBrowser();
         page = await b.newPage();
+        await applyHeadlessIdentity(page);
     }
 
     const sessionId = randomUUID();
@@ -669,10 +766,11 @@ export async function browser_session_create(args, context) {
     } else if (!visible) {
         await page.setViewport(defaultViewport);
     }
-    // No UA/Accept-Language overrides unless the caller passes one. A spoofed
-    // stale UA (Chrome/120 under a 143+ engine) contradicts the TLS/JS
-    // fingerprint and trips Cloudflare bot detection (seen on DeepSeek
-    // 2026-09-26). The real engine UA is the only self-consistent claim.
+    // A caller-supplied UA overrides the aligned default. Evading bot detection
+    // is allowed here — the constraint is self-consistency, not permission: a
+    // stale UA (Chrome/120 under a 146 engine) contradicts the TLS/JS
+    // fingerprint and trips Cloudflare (seen on DeepSeek 2026-09-26), so whatever
+    // is claimed must match what the engine actually is.
     if (userAgent) {
         await page.setUserAgent(userAgent);
     }

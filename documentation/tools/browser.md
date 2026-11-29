@@ -1,7 +1,7 @@
 # Browser & Research agents
 
 Reference documentation for headless web automation and web research. Last
-verified 2026-09-22 against `src/agents/browser/`, `src/agents/research/`,
+verified 2026-11-27 against `src/agents/browser/`, `src/agents/research/`,
 and their `config.json` files.
 
 ## Browser agent (`src/agents/browser/`)
@@ -120,17 +120,55 @@ One tool: `research.topic` (`research_topic`) — deep multi-source web
 research. `dependsOn: ["browser"]`; scrapes through the browser agent's page
 pool.
 
-Args: `query*`, `engines?` (default `['duckduckgo','google']` — bing was
-removed from the enum 2026-09-22; the handler never supported it),
-`max_pages?` (default **5**).
+Args: `query*`, `engines?` (default `['google','bing','duckduckgo']`), `max_pages?`
+(default **5**).
+
+Engine ids: `google`, `bing`, `duckduckgo`. All three run in parallel by default.
+
+DuckDuckGo's wall was **not** a permanent ban — it keyed on the literal
+`HeadlessChrome` product token in the UA. The same profile in a headed window
+returned 10 results while the headless instance got the "select all squares
+containing a duck" modal, with `navigator.webdriver` false, 5 plugins and the
+same engine version on both. `applyHeadlessIdentity()` in the browser agent
+(`src/agents/browser/index.js`) now rewrites only that product token, and reads
+platform/architecture/bitness/platform-version off the running engine (one https
+probe) so the UA-CH metadata stays self-consistent. UA token only → 10 results,
+no modal (probed 2026-11-27).
+
+**Bot-detection evasion is allowed** (2026-11-27). The rule is not "don't spoof",
+it is "don't contradict yourself": a claim that disagrees with the engine's own
+TLS/JS fingerprint gets flagged harder than the honest default (Cloudflare,
+2026-09-26). So the UA token is rewritten while the version, platform and
+architecture stay real, and UA-CH is rebuilt from the engine's own values. Any
+*further* evasion — stealth plugins, canvas/WebGL noise, cookie warming — is fair
+game as long as it stays self-consistent and nothing illegal is done.
+
+A challenge can still return under volume. Every adapter distinguishes *no
+results* from *a challenge*: an empty extraction is checked against structural
+markers first (`[data-testid="anomaly-modal"]`, `form[action*="consent"]`,
+`input#captcha-form`), then body text, then the URL (`/sorry/`). Selectors lead
+because the profile renders German and English body markers never matched the
+modal that was present in the DOM. A challenge raises `EngineChallengeError`
+naming the engine, the matched evidence and the URL.
+
+Both adapters navigate **straight to the engine's own results URL**
+(`google.com/search?q=…&hl=en&gl=us`, `bing.com/search?q=…&setlang=en`) and
+extract from the server-rendered DOM. The earlier Google flow loaded the
+homepage, set the search box value, dispatched `input` and pressed Enter, then
+`waitForNavigation` — which left the page parked on `google.com` for the full
+15 s navigation timeout, produced no results and threw no visible error. Bing's
+organic links are `bing.com/ck/a?u=a1<base64url>` redirects; the adapter decodes
+them so citations and URL ranking see the real target.
 
 Pipeline (streaming-research.js):
 
-1. **Search**: Google + DuckDuckGo in parallel (15 s timeout each, browser-
-   driven form fill + result extraction), allSettled, URLs deduped. Each adapter
-   `close()`s its page in a `finally` — results are plain objects, so the page is
-   finished the moment extraction returns. Leaving them open leaked a tab per
-   search, and those pages were the bulk of the restored pile that grew into
+1. **Search**: selected engines in parallel (15 s timeout each), allSettled,
+   URLs deduped. A rejected engine is **reported, not dropped** — it is listed
+   under *Search engines that failed* in the report, and when every engine fails
+   the tool error names each one's reason instead of "returned no URLs". Each
+   adapter `close()`s its page in a `finally` — results are plain objects, so the
+   page is finished the moment extraction returns. Leaving them open leaked a tab
+   per search, and those pages were the bulk of the restored pile that grew into
    ~50 stale tabs in the shared profile (2026-10-14).
 2. **Prioritize** heuristically: docs/api/reference URLs +100, StackOverflow
    questions +90, GitHub issues +85 / discussions +80, github.blog +70,

@@ -45,7 +45,7 @@
       "maxPages": 10,
       "maxDepth": 2,
       "timeout": 300000,
-      "searchEngines": ["google", "duckduckgo"]
+      "searchEngines": ["google", "bing", "duckduckgo"]
     },
     "vision": {
       "ttlMinutes": 30

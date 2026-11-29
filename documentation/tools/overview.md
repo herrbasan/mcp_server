@@ -96,9 +96,8 @@ Things that bite if you don't know them (each detailed in the linked doc):
   timeouts are idle-based with a 30-min absolute cap. [forge.md](forge.md)
 - Chat recursion is cycle-guarded; hop cap 25; `chat.status` is in-memory
   only. [chat.md](chat.md)
-- `research.topic`: engines google/duckduckgo only (bing was advertised but
-  never supported — removed 2026-09-22); `max_pages` default is 5.
-  [browser.md](browser.md)
+- `research.topic`: engines are `google`, `bing`, `duckduckgo` — all three run in
+  parallel by default; `max_pages` default is 5. [browser.md](browser.md)
 - Root config `agents.browser.viewport/userDataDir` and the whole
   `agents.research` section are dead config — never read. [browser.md](browser.md)
 - `git.search_*` don't validate `query` — an undefined query searches for the

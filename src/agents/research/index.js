@@ -1,8 +1,19 @@
 import { searchGoogle } from './scrapers/google-adapter.js';
+import { searchBing } from './scrapers/bing-adapter.js';
 import { searchDuckDuckGo } from './scrapers/duckduckgo-adapter.js';
 import { htmlToMarkdown } from '../../lib/html-to-markdown.js';
 import { detectBlockPage } from '../browser/index.js';
 import { StreamingResearchPipeline, prioritizeUrls } from './streaming-research.js';
+
+// All three engines run in parallel by default now that the headless UA no longer
+// trips DuckDuckGo's wall (see applyHeadlessIdentity in the browser agent). A
+// challenge returning later is reported, never silently swallowed.
+const ENGINE_SEARCH = {
+    google: searchGoogle,
+    bing: searchBing,
+    duckduckgo: searchDuckDuckGo
+};
+const DEFAULT_ENGINES = ['google', 'bing', 'duckduckgo'];
 
 // Per-source ceiling for the synthesis prompt. This pass SUMMARISES, so unlike
 // browser.fetch it hands the model one prompt containing every source at once,
@@ -13,13 +24,13 @@ const SYNTHESIS_PAGE_CHARS = 50000;
 
 export async function research_topic(args, context) {
     const { agents, gateway, prompts, progress } = context;
-    const { query, engines = ['duckduckgo', 'google'], max_pages = 5 } = args;
+    const { query, engines = DEFAULT_ENGINES, max_pages = 5 } = args;
 
     if (typeof query !== 'string' || !query.trim()) {
         throw new Error("research_topic: 'query' is required (non-empty string)");
     }
-    if (!Array.isArray(engines) || engines.some(e => e !== 'google' && e !== 'duckduckgo')) {
-        throw new Error("research_topic: 'engines' must be an array containing 'google' and/or 'duckduckgo'");
+    if (!Array.isArray(engines) || engines.length === 0 || engines.some(e => !ENGINE_SEARCH[e])) {
+        throw new Error(`research_topic: 'engines' must be a non-empty array of ${Object.keys(ENGINE_SEARCH).join(' | ')}`);
     }
 
     const browserAgent = agents.get('browser');
@@ -31,23 +42,26 @@ export async function research_topic(args, context) {
 
     log(`Phase 1: Searching for "${query}" via [${engines.join(', ')}]`, 10);
 
-    const searchPromises = [];
-    if (engines.includes('google')) searchPromises.push(searchGoogle(query, browserAgent, 15000));
-    if (engines.includes('duckduckgo')) searchPromises.push(searchDuckDuckGo(query, browserAgent, 15000));
-    if (!searchPromises.length) searchPromises.push(searchDuckDuckGo(query, browserAgent, 15000));
-
-    const searchResults = await Promise.allSettled(searchPromises);
+    const searchResults = await Promise.allSettled(engines.map(name => ENGINE_SEARCH[name](query, browserAgent, 15000)));
 
     let urls = [];
-    searchResults.forEach(res => {
-        if (res.status === 'fulfilled' && res.value) {
-            urls.push(...res.value.map(item => typeof item === 'string' ? item : item.url));
+    const engineFailures = [];
+    searchResults.forEach((res, i) => {
+        if (res.status === 'rejected') {
+            // Reported, not dropped: a run on one working engine used to read
+            // exactly like a run on two (issue #93).
+            engineFailures.push({ engine: engines[i], error: res.reason?.message || String(res.reason) });
+            return;
         }
+        urls.push(...res.value.map(item => typeof item === 'string' ? item : item.url));
     });
     urls = [...new Set(urls.filter(Boolean))];
 
     if (!urls.length) {
-        return { content: [{ type: "text", text: `Search for "${query}" returned no URLs.` }], isError: true };
+        const detail = engineFailures.length
+            ? engineFailures.map(f => `\n  ${f.engine}: ${f.error}`).join('')
+            : '\n  every engine returned an empty result set';
+        return { content: [{ type: "text", text: `Search for "${query}" returned no URLs.${detail}` }], isError: true };
     }
 
     log(`Phase 2: Collected ${urls.length} URLs. Prioritizing...`, 20);
@@ -135,7 +149,7 @@ export async function research_topic(args, context) {
         enableThinking: false
     });
 
-    const finalOutput = `${synthesisResult.content}\n\n---\n*Evaluation:\n${evalResult.content}*${sourceNotes(scrapedContent, pipeline.getFailures())}`;
+    const finalOutput = `${synthesisResult.content}\n\n---\n*Evaluation:\n${evalResult.content}*${sourceNotes(scrapedContent, pipeline.getFailures(), engineFailures)}`;
 
     return { content: [{ type: "text", text: finalOutput }] };
 }
@@ -143,8 +157,12 @@ export async function research_topic(args, context) {
 // The report is stamped with what it is actually built on. A synthesis over four
 // of seven sources reads identically to one over all seven unless the gaps are
 // named, and the same goes for a source that was cut off at the cap.
-function sourceNotes(scraped, failures) {
+function sourceNotes(scraped, failures, engineFailures = []) {
     const lines = [];
+    if (engineFailures.length) {
+        lines.push('', `*Search engines that failed (${engineFailures.length}):*`);
+        for (const f of engineFailures) lines.push(`- ${f.engine} — ${f.error}`);
+    }
     if (failures.length) {
         lines.push('', `*Sources not retrieved (${failures.length}):*`);
         for (const f of failures) lines.push(`- ${f.url} — ${f.error}`);

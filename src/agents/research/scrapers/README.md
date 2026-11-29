@@ -1,100 +1,46 @@
-# Scraper System
+# Research scraper layer
 
-Site-specific scraping strategies for improved stealth.
+Two different jobs live in this folder. Keep them apart.
 
-## Architecture
+## Search engines (`*-adapter.js`)
+
+`research.topic` calls one adapter per selected engine; `src/agents/research/index.js`
+owns the `ENGINE_SEARCH` map and the default set (`google`, `bing`, `duckduckgo`).
 
 ```
-src/scrapers/
-├── index.js           # ScraperRegistry - routes URLs to scrapers
-├── google-search.js   # Google-specific human-like behavior
-└── generic.js         # Fallback for all other sites
+google-adapter.js      → google.com/search?q=…&hl=en&gl=us
+bing-adapter.js        → bing.com/search?q=…&setlang=en   (ck/a redirects decoded)
+duckduckgo-adapter.js  → duckduckgo.com/?q=…&ia=web
+engine-block.js        → EngineChallengeError + assertNotChallenged()
 ```
 
-## How It Works
+Rules every adapter follows:
 
-**ScraperRegistry** automatically picks the right scraper for each URL:
-- Google search URLs → `GoogleSearchScraper` (human-like behavior)
-- Everything else → `GenericScraper` (direct navigation)
+- **Navigate to the results URL directly.** Driving the homepage form (type,
+  wait, Enter, `waitForNavigation`) is what broke Google: the page parked on
+  `google.com` until the 15 s timeout and the failure was invisible (issue #93,
+  2026-11-27).
+- **An empty extraction is not automatically "no results".** Call
+  `assertNotChallenged(page, engine, markers)`; it checks structural selectors,
+  then body text, then the URL, and throws `EngineChallengeError` naming the
+  engine and the matched evidence. Selectors are checked first because the
+  shared profile renders German and English body markers miss a localised modal.
+- **The UA's product token matters.** DuckDuckGo walls `HeadlessChrome/<v>` and
+  serves the same request from `Chrome/<v>` (probed 2026-11-27). The browser agent
+  aligns that token in `applyHeadlessIdentity()` before a page navigates; adapters
+  must not set their own UA.
+- **Poll for results, bounded.** Server-rendered results usually land with
+  `domcontentloaded`; the adapters re-extract for up to 5 s before giving up.
+- **Always `close()` the page in `finally`.** A page per search, never closed,
+  grew the shared profile into ~50 restored tabs (2026-10-14).
 
-**Each scrape gets a fresh browser instance** - prevents tracking across requests.
+## Page scrapers (`index.js`, `google-search.js`, `generic.js`)
 
-## Google Search Scraper
+`ScraperRegistry` routes a URL to a site-specific scraper or the generic one.
+This is the older path, kept because `content-extractor.js` uses it; the live
+research pipeline converts with `htmlToMarkdown` instead. Adding a scraper:
+implement `{ name, domains, canHandle(url), scrape(url, page) }` and register it
+in `index.js` before `GenericScraper`.
 
-Instead of directly accessing search results URL, it:
-1. Goes to google.com homepage (with `?hl=en&gl=us` for English)
-2. Waits 800-1500ms (looks human)
-3. Handles cookie dialog automatically
-4. Waits 500-1200ms
-5. Finds search box
-6. Clicks and types query with 50-150ms delays per keystroke
-7. Waits 300-800ms
-8. Presses Enter
-9. Waits for results
-
-Much stealthier than direct URL access.
-
-## Usage in Web Research
-
-Automatically integrated - no code changes needed:
-
-```javascript
-// In web-research.js scrapePageIsolated():
-// Old:
-// await page.goto(url, { waitUntil: 'domcontentloaded' });
-
-// New:
-const html = await this.scraperRegistry.scrapeUrl(url, page);
-// Automatically uses GoogleSearchScraper for Google, GenericScraper for others
-```
-
-## Adding New Site-Specific Scrapers
-
-Create `src/scrapers/site-name.js`:
-
-```javascript
-export class SiteNameScraper {
-  constructor() {
-    this.name = 'SiteNameScraper';
-    this.domains = ['example.com'];
-  }
-
-  canHandle(url) {
-    return this.domains.some(d => url.includes(d));
-  }
-
-  async scrape(url, page) {
-    // Custom scraping logic
-    await page.goto(url);
-    return await page.content();
-  }
-}
-```
-
-Register in `src/scrapers/index.js`:
-
-```javascript
-import { SiteNameScraper } from './site-name.js';
-
-this.scrapers = [
-  new GoogleSearchScraper(),
-  new SiteNameScraper(),  // Add here
-  new GenericScraper()    // Keep as fallback
-];
-```
-
-## Testing
-
-```bash
-# Test registry routing
-node test/test-scraper-registry.js
-
-# Test visually
-node test/inspect-url.js "your search query"
-```
-
-## Restart Service
-
-After changes: **restart the service in your separate terminal**
-
-Remember: Service runs independently, changes require manual restart.
+Do not describe the homepage-typing flow here again — it was removed because it
+produced zero results with no error.
