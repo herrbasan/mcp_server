@@ -1,24 +1,21 @@
-import fs from 'fs';
-import path from 'path';
 import { createRequire } from 'module';
 
 const require = createRequire(import.meta.url);
 
-process.once('message', async (job) => {
+// PDFium binds once per process, so this worker stays alive and every raster
+// job of the server reuses that binding. Page images are made one at a time on
+// demand; a process per image would pay startup and DLL load each time.
+let native = null;
+
+process.on('message', async (job) => {
     try {
-        const native = require(job.modulePath);
-        const bytes = fs.readFileSync(job.pdfPath);
-        const envelope = await native.renderPages(bytes, job.dllDir, job.width, job.limit, job.onlyPages);
-        const rendered = JSON.parse(envelope).pages;
-        fs.mkdirSync(job.outputDir, { recursive: true });
-        const pages = rendered.map((page) => {
-            const number = page.index + 1;
-            const filename = `page-${String(number).padStart(3, '0')}.png`;
-            fs.writeFileSync(path.join(job.outputDir, filename), Buffer.from(page.pngBase64, 'base64'));
-            return { page: number, filename };
-        });
-        process.send({ ok: true, pages }, () => process.exit(0));
+        if (!native) native = require(job.modulePath);
+        // The PDF arrives transferred, as a plain Uint8Array.
+        const pdf = Buffer.from(job.pdf.buffer, job.pdf.byteOffset, job.pdf.byteLength);
+        const envelope = JSON.parse(await native.renderPages(pdf, job.dllDir, job.width, job.limit, job.onlyPages));
+        const pages = envelope.pages.map((page) => ({ page: page.index + 1, png: Buffer.from(page.pngBase64, 'base64') }));
+        process.send({ id: job.id, ok: true, pages });
     } catch (error) {
-        process.send({ ok: false, error: error.stack || error.message }, () => process.exit(1));
+        process.send({ id: job.id, ok: false, error: error.stack || error.message });
     }
 });

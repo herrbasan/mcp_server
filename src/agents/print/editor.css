@@ -83,30 +83,11 @@ nui-select[disabled] { pointer-events: none; opacity: .55; }
 
 .workspace {
     display: grid;
-    grid-template-columns: 180px minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
     flex: 1;
     min-height: 0;
 }
-.thumbnail-pane {
-    min-height: 0;
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    padding: var(--nui-space);
-    border-right: var(--border-thickness) solid var(--color-shade4);
-    background: var(--color-shade2);
-    scrollbar-width: thin;
-    scrollbar-color: var(--color-shade4) transparent;
-}
-.thumbnail-pane::-webkit-scrollbar { width: 8px; }
-.thumbnail-pane::-webkit-scrollbar-track { background: transparent; }
-.thumbnail-pane::-webkit-scrollbar-thumb {
-    border: 2px solid transparent;
-    border-radius: 8px;
-    background: var(--color-shade4);
-    background-clip: content-box;
-}
-.thumbnail-pane::-webkit-scrollbar-thumb:hover { background: var(--color-shade6); background-clip: content-box; }
-.pane-label, .eyebrow {
+.eyebrow {
     margin-bottom: var(--nui-space-quarter);
     color: var(--text-color-dim);
     
@@ -114,21 +95,6 @@ nui-select[disabled] { pointer-events: none; opacity: .55; }
     letter-spacing: .11em;
     text-transform: uppercase;
 }
-.thumbnails { display: grid; gap: var(--nui-space); }
-.thumbnail {
-    display: block;
-    width: 100%;
-    padding: 8px;
-    border: var(--border-thickness) solid transparent;
-    border-radius: var(--border-radius1);
-    background: transparent;
-    text-align: left;
-    cursor: pointer;
-}
-.thumbnail:hover { background: var(--color-shade3); }
-.thumbnail.active { border-color: var(--color-highlight); background: var(--color-shade3); }
-.thumbnail img { display: block; width: 100%; background: #fff; box-shadow: 0 1px 4px var(--shadow-color); }
-.thumbnail span { display: block; margin-top: 4px; color: var(--text-color-dim); text-align: center; }
 
 .preview-pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .preview-heading {
@@ -144,109 +110,14 @@ nui-select[disabled] { pointer-events: none; opacity: .55; }
 }
 .preview-tools { display: flex; align-items: center; gap: var(--nui-space); flex: 0 0 auto; }
 .preview-heading nui-select { width: auto; flex: 0 0 auto; }
-.pages {
-    --paper-width: 760px;
+/* The paper is its own document: the printed stylesheet would otherwise style
+   the editor's own surface. */
+.preview {
     flex: 1;
     min-height: 0;
-    overflow: auto;
-    padding: var(--nui-space) var(--nui-space) 70px;
-    background: var(--color-shade2);
-    scroll-behavior: smooth;
-}
-.print-page { max-width: var(--paper-width); margin: 0 auto var(--nui-space); }
-.page-heading { display: flex; align-items: baseline; justify-content: space-between; margin: 0 0 6px 2px; }
-.page-heading strong { color: var(--text-color); font-weight: 600; }
-.page-heading span { color: var(--text-color-dim); }
-.page-stage { display: block; }
-/* The paper is the printed artefact: it stays white in both themes. */
-.paper {
-    position: relative;
     width: 100%;
-    background: #fff;
-    box-shadow: 0 2px 12px var(--shadow-color), 0 0 0 1px var(--color-shade4);
-}
-.paper img { display: block; width: 100%; height: auto; }
-
-/* Break spots: a narrow band at the target's vertical position. The band is the
-   hit area; the line and handle appear on hover or focus, so the printed page
-   stays readable until asked. */
-.break-layer { position: absolute; inset: 0; pointer-events: none; }
-.break-spot {
-    position: absolute;
-    left: 0;
-    right: 0;
-    /* The measured y is the first line's glyph top; the band is kept narrow and
-       biased upward so the line reads as sitting above the element, and so
-       neighbouring spots (roughly a line apart) do not overlap each other. */
-    top: calc(var(--y) * 100% - 15px);
-    height: 18px;
-    padding: 0;
     border: 0;
-    background: none;
-    opacity: 0;
-    pointer-events: auto;
-    cursor: pointer;
-    transition: opacity .12s ease;
-}
-.break-spot:hover,
-.break-spot:focus-visible {
-    /* A hint, not a slab. */
-    background: rgba(240, 244, 246, 0.8);
-}
-.break-spot:hover,
-.break-spot:focus-visible,
-.break-spot.active { opacity: 1; }
-/* "Show all spots": every position visible at once, for review and screenshots. */
-.pages.show-all .break-spot { opacity: 1; }
-.break-kind { display: none; }
-.pages.show-all .break-kind {
-    display: inline;
-    margin-right: 5px;
-    padding-right: 5px;
-    border-right: 1px solid rgba(255, 255, 255, .45);
-}
-/* Reviewing every spot at once: sit the label above its line so it does not
-   cover the text the line points at. */
-.pages.show-all .break-handle { transform: translateY(-100%); margin-top: -2px; }
-.break-spot:disabled { cursor: wait; }
-/* A disabled break spot must stay invisible: nui_wc2's theme paints disabled
-   buttons at opacity .4, which would reveal every spot at once. */
-.break-spot:disabled { opacity: 0; }
-.pages.busy .break-spot { cursor: wait; }
-.break-rule {
-    position: absolute;
-    left: 0;
-    right: 0;
-    top: 50%;
-    border-top: 1px dashed #c2412c;
-}
-.break-spot.active .break-rule { border-top-style: solid; border-top-color: var(--color-highlight); }
-.break-handle {
-    position: absolute;
-    left: 7px;
-    top: 50%;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 21px;
-    padding: 0 10px 0 7px;
-    border-radius: 11px;
-    color: #fff;
-    background: #c2412c;
-    
-    font-weight: 600;
-    line-height: 1;
-    white-space: nowrap;
-    transform: translateY(-50%);
-    box-shadow: 0 1px 4px var(--shadow-color);
-}
-.break-spot.active .break-handle { background: var(--color-highlight); }
-.break-arrow {
-    width: 0;
-    height: 0;
-    border-top: 4px solid transparent;
-    border-bottom: 4px solid transparent;
-    border-left: 6px solid currentColor;
+    background: var(--color-shade2);
 }
 
 .empty-state { min-height: calc(100vh - 64px); display: grid; place-items: center; padding: var(--nui-space-double); }
@@ -263,5 +134,4 @@ nui-select[disabled] { pointer-events: none; opacity: .55; }
 @media (max-width: 1180px) {
     .document-bar { flex-wrap: wrap; gap: var(--nui-space-quarter) var(--nui-space-half); }
     .document-identity { max-width: 220px; }
-    .pages { --paper-width: 620px; padding-left: var(--nui-space-half); padding-right: var(--nui-space-half); }
 }

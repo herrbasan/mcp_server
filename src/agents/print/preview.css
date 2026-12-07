@@ -1,0 +1,292 @@
+/* print.css styles <body> for the printed page, and the preview's own surface
+   lives in the same document. Everything that is preview chrome — frames,
+   headings, break handles — therefore states its own type and colour instead
+   of inheriting the document's. */
+
+html {
+    height: 100%;
+}
+
+body {
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+    background: #e9eef1;
+}
+
+/* The flow the geometry is measured from. It must be laid out, so it stays in
+   the document — but it is never painted and never interactive. */
+#master {
+    position: absolute;
+    top: 0;
+    left: 0;
+    visibility: hidden;
+    pointer-events: none;
+    z-index: -1;
+}
+
+.print-flow {
+    box-sizing: border-box;
+    /* The page view clips, not the flow: a view shows one column of a flow
+       whose columns continue to the right. */
+    overflow: visible;
+    column-fill: auto;
+    column-gap: 0;
+}
+
+/* The print stylesheet asks for page breaks; a column IS the page here, and
+   break-before: page is ignored inside a multicol container. The preview
+   carries its own break classes for that reason: the print classes also set the
+   legacy page-break alias, which wins the cascade and leaves no break at all. */
+.preview-break-before { break-before: column !important; }
+.preview-break-after { break-after: column !important; }
+.nui-preset-page-break { break-before: column !important; }
+.print-section-pages .nui-blocks-section,
+.print-section-pages .nui-blocks-main:not(:first-child) { break-before: column !important; }
+.print-section-pages .nui-blocks-main > .nui-blocks-section:first-of-type { break-before: auto !important; }
+h1, h2, h3, h4 { break-after: avoid !important; }
+.nui-preset-band .nui-blocks-block,
+.nui-blocks-media,
+.nui-blocks-columns,
+table,
+pre,
+blockquote,
+tr { break-inside: avoid !important; }
+
+.workspace {
+    display: grid;
+    grid-template-columns: 180px minmax(0, 1fr);
+    height: 100%;
+}
+
+/* The rail shows the pages as they are: each thumbnail is the same flow,
+   translated to its column and scaled down. */
+.rail {
+    min-height: 0;
+    overflow-y: auto;
+    padding: 12px;
+    border-right: 1px solid #c9d3da;
+    background: #e2e6e9;
+    scrollbar-width: thin;
+}
+
+.rail-entry {
+    display: block;
+    width: 100%;
+    margin-bottom: 10px;
+    padding: 8px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+    font: 600 12px/1.3 "Segoe UI", system-ui, sans-serif;
+    color: #26313b;
+}
+
+.rail-entry:hover { background: #dce4e9; }
+.rail-entry.active { border-color: #2d536f; background: #dce4e9; }
+
+/* A thumbnail is a page, not a content column: the paper box carries the page
+   margins and clips the flow, exactly as the large page view does. */
+.rail-thumb {
+    display: block;
+    position: relative;
+    width: 100%;
+    overflow: hidden;
+    background: #fff;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, .18);
+}
+
+.rail-paper {
+    position: absolute;
+    top: 0;
+    left: 0;
+    overflow: hidden;
+    background: #fff;
+    transform-origin: top left;
+}
+
+.rail-entry strong { display: block; margin-top: 6px; }
+.rail-entry span:not(.rail-thumb) {
+    display: block;
+    margin-top: 2px;
+    font-weight: 400;
+    color: #5c6a75;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.pages {
+    --paper-width: 760px;
+    height: 100%;
+    min-height: 0;
+    overflow: auto;
+    padding: 24px 24px 70px;
+    background: #e9eef1;
+    scroll-behavior: smooth;
+}
+
+.print-page {
+    width: var(--paper-width);
+    margin: 0 auto 24px;
+}
+
+.page-heading {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    margin: 0 0 6px 2px;
+    font: 600 13px/1.4 "Segoe UI", system-ui, sans-serif;
+    color: #26313b;
+}
+
+.page-heading span {
+    font-weight: 400;
+    color: #5c6a75;
+}
+
+/* The frame is the page as shown (scaled); the paper inside it is the page at
+   its natural size, scaled by a transform. The break layer is a sibling of the
+   paper so its handles keep their size at every zoom. */
+.page-stage {
+    position: relative;
+    width: var(--paper-width);
+}
+
+.paper-frame {
+    position: relative;
+    width: 100%;
+    background: #fff;
+    box-shadow: 0 2px 12px rgba(0, 0, 0, .14), 0 0 0 1px #c9d3da;
+}
+
+.paper {
+    position: absolute;
+    top: 0;
+    left: 0;
+    overflow: hidden;
+    background: #fff;
+    transform-origin: top left;
+}
+
+.chrome-band {
+    position: absolute;
+    left: 0;
+    width: 100%;
+}
+
+.page-view {
+    position: absolute;
+    overflow: hidden;
+}
+
+.print-flow-clone {
+    position: absolute;
+    top: 0;
+    left: 0;
+}
+
+.break-layer {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+}
+
+/* Break spots: a narrow band at the target's vertical position. The band is the
+   hit area; the line and handle appear on hover or focus, so the page stays
+   readable until asked. */
+.break-spot {
+    position: absolute;
+    left: 0;
+    right: 0;
+    /* The measured y is the first line's glyph top; the band is kept narrow and
+       biased upward so the line reads as sitting above the element, and so
+       neighbouring spots (roughly a line apart) do not overlap each other. */
+    top: calc(var(--y) * 100% - 15px);
+    height: 18px;
+    padding: 0;
+    border: 0;
+    background: none;
+    opacity: 0;
+    pointer-events: auto;
+    cursor: pointer;
+    transition: opacity .12s ease;
+}
+
+.break-spot:hover,
+.break-spot:focus-visible {
+    background: rgba(240, 244, 246, .8);
+}
+
+.break-spot:hover,
+.break-spot:focus-visible,
+.break-spot.active {
+    opacity: 1;
+}
+
+.pages.show-all .break-spot {
+    opacity: 1;
+}
+
+.break-kind {
+    display: none;
+}
+
+.pages.show-all .break-kind {
+    display: inline;
+    margin-right: 5px;
+    padding-right: 5px;
+    border-right: 1px solid rgba(255, 255, 255, .45);
+}
+
+/* Reviewing every spot at once: sit the label above its line so it does not
+   cover the text the line points at. */
+.pages.show-all .break-handle {
+    transform: translateY(-100%);
+    margin-top: -2px;
+}
+
+.break-rule {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 50%;
+    border-top: 1px dashed #c2412c;
+}
+
+.break-spot.active .break-rule {
+    border-top-style: solid;
+    border-top-color: #2d536f;
+}
+
+.break-handle {
+    position: absolute;
+    left: 7px;
+    top: 50%;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 21px;
+    padding: 0 10px 0 7px;
+    border-radius: 11px;
+    color: #fff;
+    background: #c2412c;
+    font: 600 12px/1 "Segoe UI", system-ui, sans-serif;
+    white-space: nowrap;
+    transform: translateY(-50%);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, .25);
+}
+
+.break-spot.active .break-handle {
+    background: #2d536f;
+}
+
+.break-arrow {
+    width: 0;
+    height: 0;
+    border-top: 4px solid transparent;
+    border-bottom: 4px solid transparent;
+    border-left: 6px solid currentColor;
+}

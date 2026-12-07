@@ -7,10 +7,27 @@ import express from 'express';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const sessions = new Map();
 const SESSION_TTL_MS = 6 * 60 * 60 * 1000;
-// Each live session holds a warm Chromium so break edits do not re-parse the
-// document. Browsers that were never closed (crash, killed tab) would otherwise
-// accumulate until the TTL, so the oldest idle one is evicted.
+// A session owns the document's source and, from the moment a PDF is asked
+// for, a warm Chromium. Browsers that were never closed (crash, killed tab)
+// would otherwise accumulate until the TTL, so the oldest idle one is evicted.
 const MAX_SESSIONS = 4;
+const BREAK_TARGET_KINDS = ['section', 'block', 'columns', 'heading', 'paragraph', 'item', 'unit'];
+const SOURCE_MIME = {
+    '.css': 'text/css; charset=utf-8',
+    '.js': 'text/javascript; charset=utf-8',
+    '.mjs': 'text/javascript; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.gif': 'image/gif',
+    '.webp': 'image/webp',
+    '.avif': 'image/avif',
+    '.woff': 'font/woff',
+    '.woff2': 'font/woff2',
+    '.mp3': 'audio/mpeg',
+    '.mp4': 'video/mp4'
+};
 let editorRoot;
 let deps;
 
@@ -76,33 +93,57 @@ function printOptions(body) {
     return options;
 }
 
-async function renderSession(session, body = {}) {
+// The preview paginates in the browser, so a session starts without a browser
+// at all; Chromium is opened the first time a caller asks for the PDF itself.
+async function ensureRenderer(session) {
+    if (!session.renderer) session.renderer = await deps.createRenderSession({ path: session.inputPath });
+    return session.renderer;
+}
+
+async function printWith(session, body, pictures) {
     assertIdle(session);
     session.rendering = true;
     try {
-        const result = await session.renderer.render(printOptions(body), {
-            preview: true,
-            width: body.width ?? 1100,
-            outputFolder: session.folder
-        });
-        session.revision++;
-        const { manifest } = result;
+        const renderer = await ensureRenderer(session);
+        const result = await renderer.render(printOptions(body), { pictures });
         return {
             token: session.token,
-            revision: session.revision,
-            sourceSha256: session.sourceSha256,
-            externallyChanged: manifest.sourceSha256 !== session.sourceSha256,
-            options: manifest.options,
-            targets: manifest.targets.filter((target) => target.page && ['section', 'block', 'columns', 'heading', 'paragraph', 'item', 'unit'].includes(target.kind)),
-            pageCount: manifest.pageCount,
-            pages: manifest.previews.map((preview) => ({ page: preview.page, url: storageUrl(preview.path) })),
-            pdfUrl: storageUrl(manifest.pdf),
-            timings: manifest.timings,
-            warnings: manifest.warnings
+            sourceSha256: result.sourceSha256,
+            externallyChanged: result.sourceSha256 !== session.sourceSha256,
+            options: result.options,
+            targets: result.targets.filter((target) => target.page && BREAK_TARGET_KINDS.includes(target.kind)),
+            pageCount: result.pageCount,
+            pageSize: result.pageSize,
+            timings: result.timings,
+            warnings: result.warnings,
+            pdf: result.pdf
         };
     } finally {
         session.rendering = false;
     }
+}
+
+// The pagination the backend's own Chromium prints, for the preview to compare
+// against. Measurement only — no pictures are printed, which is what makes it
+// affordable on a long document.
+async function verify(req) {
+    const session = sessionFor(req);
+    const { pdf, ...result } = await printWith(session, req.body, 'probe');
+    return result;
+}
+
+// The deliverable, printed from the source with the options the preview shows.
+async function pdf(req) {
+    const session = sessionFor(req);
+    const { pdf: bytes, ...result } = await printWith(session, req.body, 'original');
+    fs.mkdirSync(session.folder, { recursive: true });
+    const pdfPath = path.join(session.folder, 'document.pdf');
+    fs.writeFileSync(pdfPath, bytes);
+    return {
+        url: storageUrl(path.relative(deps.storageRoot, pdfPath).split(path.sep).join('/')),
+        sourceSha256: result.sourceSha256,
+        pageCount: result.pageCount
+    };
 }
 
 async function open(req) {
@@ -118,44 +159,56 @@ async function open(req) {
     const sourcePath = deps.resolveExisting(req.body?.path, 'print.editor');
     const source = fs.readFileSync(sourcePath, 'utf8');
     const token = crypto.randomUUID();
-    const session = {
+    sessions.set(token, {
         token,
         sourcePath,
         inputPath: req.body.path,
         source,
         sourceSha256: sha256(source),
+        // Only the deliverable is written here, and only when it is asked for.
         folder: path.join(editorRoot, token),
-        revision: 0,
         lastTouched: Date.now(),
         rendering: false,
         renderer: null
+    });
+    log(`open ${req.body.path} ${source.length} bytes`);
+    return {
+        token,
+        path: req.body.path,
+        source,
+        sourceSha256: sha256(source),
+        // The preview resolves the document's own media against this, the way
+        // the print page resolves it against its source route.
+        sourceBase: `/print/source/${token}/`,
+        chrome: { insetMm: deps.chromeInsetMm, gapMm: deps.chromeGapMm, maxFraction: deps.maxChromeFraction }
     };
-    sessions.set(token, session);
-    try {
-        const started = Date.now();
-        session.renderer = await deps.createRenderSession({
-            path: req.body.path,
-            name: 'editor',
-            _mapTargets: true
-        });
-        const rendered = await renderSession(session, req.body);
-        log(`open ${req.body.path} ${Date.now() - started}ms ${JSON.stringify(rendered.timings)}`);
-        return { ...rendered, path: session.inputPath, source };
-    } catch (error) {
-        log(`open ${req.body.path} FAILED: ${error.message}`);
-        sessions.delete(token);
-        if (session.renderer) await session.renderer.close();
-        fs.rmSync(session.folder, { recursive: true, force: true });
-        throw error;
-    }
 }
 
-async function render(req) {
-    const session = sessionFor(req);
-    const started = Date.now();
-    const result = await renderSession(session, req.body);
-    log(`render ${session.inputPath} ${Date.now() - started}ms ${JSON.stringify(result.timings)}`);
-    return result;
+// The document's own media, for the preview to load. Confined to the folder the
+// document lives in, and reachable only with the session's token.
+function source(req, res) {
+    const session = sessions.get(req.params.token);
+    if (!session) {
+        res.status(404).json({ error: 'print.editor: session not found; reopen the document' });
+        return;
+    }
+    session.lastTouched = Date.now();
+    const base = path.dirname(session.sourcePath);
+    const relative = (req.params.splat ?? []).map((segment) => decodeURIComponent(segment)).join('/');
+    const absolute = path.resolve(base, relative);
+    if (absolute !== base && !absolute.startsWith(base + path.sep)) {
+        res.status(403).json({ error: 'print.editor: path escapes the document folder' });
+        return;
+    }
+    if (!fs.existsSync(absolute) || !fs.statSync(absolute).isFile()) {
+        res.status(404).json({ error: 'print.editor: file not found' });
+        return;
+    }
+    res.writeHead(200, {
+        'content-type': SOURCE_MIME[path.extname(absolute).toLowerCase()] ?? 'application/octet-stream',
+        'cache-control': 'no-store'
+    });
+    fs.createReadStream(absolute).pipe(res);
 }
 
 async function save(req) {
@@ -201,19 +254,32 @@ export function initEditor(context, dependencies) {
     fs.mkdirSync(editorRoot, { recursive: true });
     const app = context.app;
     if (!app) return;
+    // The editor's own files are read once, with the API they call. Read per
+    // request instead, a file edited while the server runs would give the
+    // editor a new front end over the previous start's routes.
+    const assets = Object.fromEntries(['editor.html', 'editor.js', 'editor.css', 'preview.html', 'preview.js', 'preview.css', 'print.css', 'document.js', 'host-events.js']
+        .map((name) => [name, fs.readFileSync(path.join(__dirname, name))]));
+    const asset = (name, type) => (_req, res) => res.type(type).send(assets[name]);
     app.get('/print', (req, res, next) => {
         if (deps.parentOrigins?.length) {
             res.setHeader('Content-Security-Policy', `frame-ancestors ${deps.parentOrigins.join(' ')}`);
         }
         next();
-    }, (_req, res) => res.sendFile(path.join(__dirname, 'editor.html')));
+    }, asset('editor.html', 'text/html'));
     app.get('/print/host-config.json', (_req, res) => res.json({ parentOrigins: deps.parentOrigins ?? [] }));
-    app.get('/print/host-events.js', (_req, res) => res.sendFile(path.join(__dirname, 'host-events.js')));
-    app.get('/print/editor.js', (_req, res) => res.sendFile(path.join(__dirname, 'editor.js')));
-    app.get('/print/editor.css', (_req, res) => res.sendFile(path.join(__dirname, 'editor.css')));
+    app.get('/print/host-events.js', asset('host-events.js', 'text/javascript'));
+    app.get('/print/editor.js', asset('editor.js', 'text/javascript'));
+    app.get('/print/editor.css', asset('editor.css', 'text/css'));
+    app.get('/print/preview.html', asset('preview.html', 'text/html'));
+    app.get('/print/preview.js', asset('preview.js', 'text/javascript'));
+    app.get('/print/preview.css', asset('preview.css', 'text/css'));
+    app.get('/print/print.css', asset('print.css', 'text/css'));
+    app.get('/print/document.js', asset('document.js', 'text/javascript'));
     app.use('/print/nui', express.static(deps.nuiRoot, { fallthrough: false, index: false }));
+    app.get('/print/source/:token/*splat', source);
     app.post('/print/api/open', express.json({ limit: '64kb' }), route(open));
-    app.post('/print/api/render', express.json({ limit: '64kb' }), route(render));
+    app.post('/print/api/verify', express.json({ limit: '64kb' }), route(verify));
+    app.post('/print/api/pdf', express.json({ limit: '64kb' }), route(pdf));
     app.post('/print/api/save', express.json({ limit: '4mb' }), route(save));
     app.post('/print/api/close', express.json({ limit: '64kb' }), route(close));
 }

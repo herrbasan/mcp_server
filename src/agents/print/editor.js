@@ -34,8 +34,10 @@ const ui = {
     name: $('document-name'), pathLabel: $('document-path'), style: $('style'), format: $('format'), orientation: $('orientation'),
     styleSelect: $('style-select'), formatSelect: $('format-select'), orientationSelect: $('orientation-select'),
     sectionPages: $('section-pages'), save: $('save'), dirty: $('dirty-state'), pdf: $('download-pdf'), notice: $('notice'), status: $('status-bar'),
-    thumbnails: $('thumbnails'), pages: $('pages'),     zoom: $('zoom'), zoomSelect: $('zoom-select'), showAll: $('show-all')
+    thumbnails: $('thumbnails'), preview: $('preview'), zoom: $('zoom'), zoomSelect: $('zoom-select'), showAll: $('show-all')
 };
+
+const BREAK_TARGET_KINDS = ['section', 'block', 'columns', 'heading', 'paragraph', 'item', 'unit'];
 
 const state = {
     token: null,
@@ -44,13 +46,30 @@ const state = {
     options: null,
     savedOptions: null,
     targets: [],
-    pages: [],
-    pdfUrl: '#',
-    revision: 0,
+    pageCount: 0,
     busy: false,
     externallyChanged: false,
-    path: null
+    path: null,
+    // The deliverable, once it was printed for these options.
+    pdf: null
 };
+
+// The paper lives in its own document so the printed stylesheet cannot reach
+// the editor's own surface; the two talk through this handle.
+function previewWindow() {
+    const preview = ui.preview.contentWindow?.preview;
+    if (!preview) throw new Error('print.editor: the preview surface did not load');
+    return preview;
+}
+
+async function readyPreview() {
+    if (ui.preview.contentWindow?.preview) return ui.preview.contentWindow.preview;
+    await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('print.editor: the preview surface did not load')), 30000);
+        ui.preview.addEventListener('load', () => { clearTimeout(timer); resolve(); }, { once: true });
+    });
+    return previewWindow();
+}
 
 function element(tag, className, text) {
     const node = document.createElement(tag);
@@ -94,20 +113,20 @@ function updateActions() {
     const dirty = isDirty();
     ui.dirty.textContent = state.externallyChanged ? 'File changed on disk' : dirty ? 'Unsaved changes' : '';
     ui.save.disabled = state.busy || !dirty || state.externallyChanged;
+    ui.pdf.disabled = !state.token;
     for (const control of [ui.style, ui.format, ui.orientation, ui.sectionPages, ui.path]) control.disabled = state.busy;
     // nui-select renders its own control button and ignores the inner select's
     // disabled state, so the host carries it too.
     for (const host of [ui.styleSelect, ui.formatSelect, ui.orientationSelect, ui.zoomSelect]) {
         host.toggleAttribute('disabled', state.busy);
     }
-    // Break spots deliberately stay enabled: nui_wc2's theme gives disabled
-    // buttons opacity .4, which made every spot flash visible during a render.
-    // clickSpot already ignores clicks while busy.
-    ui.pages.classList.toggle('busy', state.busy);
 }
 
 function setBusy(busy, message = '') {
     state.busy = busy;
+    // The paper is not interactive while a document is being rendered; this is
+    // also what a caller waits on to know the editor has settled.
+    document.body.dataset.state = busy ? 'busy' : 'idle';
     updateActions();
     if (message) showNotice(message);
 }
@@ -125,33 +144,18 @@ function syncOptionControls() {
     ui.sectionPages.checked = state.options.sectionPages;
 }
 
-function applyRender(result, { initial = false } = {}) {
-    state.token = result.token;
-    state.revision = result.revision;
-    state.options = result.options;
-    state.targets = result.targets;
-    state.pages = result.pages;
-    state.pdfUrl = result.pdfUrl;
-    state.externallyChanged = result.externallyChanged;
-    state.sourceSha256 = result.sourceSha256;
-    if (initial) {
-        state.source = result.source;
-        state.savedOptions = editableOptions(result.options);
-    }
+// The preview owns the paper and the rail; the editor keeps the options it
+// edits.
+function applyGeometry(report) {
+    state.options = report.options;
+    state.targets = report.targets.filter((target) => target.page && BREAK_TARGET_KINDS.includes(target.kind));
+    state.pageCount = report.pageCount;
     syncOptionControls();
-    buildPreview();
     updateActions();
 }
 
 function targetName(target) {
     return target.heading || target.text || target.id;
-}
-
-// Phase marks are cumulative, so the largest is the server-side total.
-function timingLabel(result) {
-    const marks = Object.values(result.timings ?? {}).filter((value) => typeof value === 'number');
-    if (!marks.length) return '';
-    return ` in ${(Math.max(...marks) / 1000).toFixed(1)} s`;
 }
 
 // A break is a position on the paper, expressed in page-height units so that
@@ -167,124 +171,15 @@ function orderedTargets() {
     return [...state.targets].sort((a, b) => a.page - b.page || a.y - b.y);
 }
 
-function rulePositions() {
-    const ordered = orderedTargets();
-    const rules = [];
-    ordered.forEach((target, index) => {
-        if (state.options.breakBefore.includes(target.id)) {
-            rules.push({ key: `breakBefore:${target.id}`, id: target.id, pos: target.page + target.y });
-        }
-        if (state.options.breakAfter.includes(target.id)) {
-            const next = ordered[index + 1];
-            if (next) rules.push({ key: `breakAfter:${target.id}`, id: target.id, pos: next.page + next.y });
-        }
-    });
-    return rules;
-}
-
-function spotsFor(pageNumber, rules) {
-    const ordered = orderedTargets();
-    const spots = [];
-    // Nothing precedes the document's first target, so a break at that position
-    // only produces an empty page. Skip the position, not just that one target:
-    // its heading (and anything else co-located) sits at the same y.
-    const firstPos = ordered.length ? ordered[0].page + ordered[0].y : null;
-    for (const target of ordered) {
-        if (target.page !== pageNumber) continue;
-        const pos = pageNumber + target.y;
-        if (firstPos !== null && Math.abs(pos - firstPos) < SAME_SPOT) continue;
-        const twin = spots.find((spot) => Math.abs(spot.pos - pos) < SAME_SPOT);
-        if (twin) {
-            if (twin.kind !== 'section' && target.kind === 'section') Object.assign(twin, { id: target.id, kind: target.kind, heading: target.heading, text: target.text });
-            continue;
-        }
-        spots.push({ id: target.id, kind: target.kind, heading: target.heading, text: target.text, page: pageNumber, y: target.y, pos });
-    }
-    for (const spot of spots) spot.rules = rules.filter((rule) => Math.abs(rule.pos - spot.pos) < SAME_SPOT);
-    return spots;
-}
-
-function breakSpot(spot) {
-    const active = spot.rules.length > 0;
-    const control = element('button', `break-spot${active ? ' active' : ''}`);
-    control.type = 'button';
-    control.style.setProperty('--y', String(spot.y));
-    control.dataset.kind = spot.kind;
-    control.title = `${active ? 'Remove this page break' : 'Start a new page here'} — ${spot.kind}: ${targetName(spot)}`;
-    control.setAttribute('aria-label', control.title);
-    control.setAttribute('aria-pressed', String(active));
-    const handle = element('span', 'break-handle');
-    handle.append(
-        element('span', 'break-arrow'),
-        element('span', 'break-kind', spot.kind),
-        element('span', 'break-label', active ? 'Page break' : 'Break here')
-    );
-    control.append(element('span', 'break-rule'), handle);
-    control.addEventListener('click', () => clickSpot(spot));
-    return control;
-}
-
-function buildPreview() {
-    const scrollTop = ui.pages.scrollTop;
-    const activePage = Number(ui.thumbnails.querySelector('.thumbnail.active')?.dataset.page ?? 1);
-    ui.thumbnails.replaceChildren();
-    ui.pages.replaceChildren();
-    ui.pdf.disabled = !state.token;
-    ui.pdf.dataset.href = `${state.pdfUrl}?v=${state.revision}`;
-
-    const rules = rulePositions();
-    const spots = new Map(state.pages.map((page) => [page.page, spotsFor(page.page, rules)]));
-
-    for (const page of state.pages) {
-        const thumb = element('button', 'thumbnail');
-        thumb.type = 'button';
-        thumb.dataset.page = page.page;
-        const image = element('img');
-        image.src = `${page.url}?v=${state.revision}`;
-        image.alt = '';
-        thumb.append(image, element('span', '', `Page ${page.page}`));
-        thumb.addEventListener('click', () => {
-            document.querySelector(`.print-page[data-page="${page.page}"]`)?.scrollIntoView({ block: 'start' });
-            setActiveThumbnail(page.page);
-        });
-        ui.thumbnails.append(thumb);
-
-        const article = element('article', 'print-page');
-        article.dataset.page = page.page;
-        const pageSpots = spots.get(page.page);
-        const heading = element('div', 'page-heading');
-        heading.append(
-            element('strong', '', `Page ${page.page}`),
-            element('span', '', pageSpots.length ? `${pageSpots.length} spot${pageSpots.length === 1 ? '' : 's'} to break at` : 'no break spots on this page')
-        );
-
-        const stage = element('div', 'page-stage');
-        const paper = element('div', 'paper');
-        const pageImage = element('img');
-        pageImage.src = `${page.url}?v=${state.revision}`;
-        pageImage.alt = `Printed page ${page.page}`;
-        const layer = element('div', 'break-layer');
-        for (const spot of pageSpots) layer.append(breakSpot(spot));
-        paper.append(pageImage, layer);
-        stage.append(paper);
-        article.append(heading, stage);
-        ui.pages.append(article);
-    }
-    setActiveThumbnail(Math.min(activePage, state.pages.length));
-    ui.pages.scrollTop = scrollTop;
-}
-
-function setActiveThumbnail(pageNumber) {
-    for (const thumb of ui.thumbnails.children) thumb.classList.toggle('active', Number(thumb.dataset.page) === Number(pageNumber));
-}
-
+// Style, format, orientation and section-per-page are baked into the document,
+// so they re-render it. Breaks only move classes and never come back here.
 async function render() {
     if (!state.token || state.busy) return;
-    setBusy(true, 'Rendering the changed pages…');
+    setBusy(true, 'Rendering the document…');
     try {
-        const result = await api('render', { token: state.token, ...editableOptions() });
-        applyRender(result);
-        showNotice(state.externallyChanged ? 'The source changed on disk. Reopen before saving.' : `Rendered ${result.pageCount} page${result.pageCount === 1 ? '' : 's'}${timingLabel(result)}.`, state.externallyChanged ? 'warning' : '');
+        const report = await previewWindow().setOptions(editableOptions());
+        applyGeometry(report);
+        showNotice(`Rendered ${report.pageCount} page${report.pageCount === 1 ? '' : 's'}.`);
     } catch (error) {
         showNotice(error.message, 'error');
     } finally {
@@ -295,9 +190,10 @@ async function render() {
 // Clicking a spot that already carries a break removes it; clicking an empty
 // spot makes it the break and clears any other break close enough that the two
 // would fight over the same stretch of paper.
-async function clickSpot(spot) {
+function clickSpot(spot) {
     if (state.busy) return;
-    const rules = rulePositions();
+    const preview = previewWindow();
+    const rules = preview.rules();
     const here = rules.filter((rule) => Math.abs(rule.pos - spot.pos) < SAME_SPOT);
     const near = rules.filter((rule) => Math.abs(rule.pos - spot.pos) < BREAK_MARGIN);
     const dropped = new Set((here.length ? here : near).map((rule) => rule.key));
@@ -308,23 +204,49 @@ async function clickSpot(spot) {
         breakBefore: here.length ? breakBefore : [...breakBefore, spot.id],
         breakAfter: state.options.breakAfter.filter((id) => kept(id, 'breakAfter'))
     };
-    buildPreview();
-    updateActions();
-    await render();
+    try {
+        const report = preview.setBreaks({
+            breakBefore: state.options.breakBefore,
+            breakAfter: state.options.breakAfter
+        });
+        applyGeometry(report);
+        showNotice(`Rendered ${report.pageCount} page${report.pageCount === 1 ? '' : 's'}.`);
+    } catch (error) {
+        showNotice(error.message, 'error');
+    }
 }
 
 async function openDocument(path) {
     if (state.busy) return;
-    setBusy(true, 'Rendering the document…');
+    setBusy(true, 'Opening the document…');
     try {
         if (state.token) {
             try { await api('close', { token: state.token }); } catch (error) { console.warn(error.message); }
         }
         const result = await api('open', { path });
-        applyRender(result, { initial: true });
+        // The preview measures a laid-out document: the workspace has to be on
+        // screen before the flow is rendered, or every rect is empty.
         ui.bar.hidden = false;
         ui.workspace.hidden = false;
         ui.empty.hidden = true;
+        const preview = await readyPreview();
+        preview.onSpotClick = clickSpot;
+        const report = await preview.load({
+            source: result.source,
+            base: result.sourceBase,
+            requested: {},
+            chromeConf: result.chrome
+        });
+        state.token = result.token;
+        state.source = result.source;
+        state.sourceSha256 = result.sourceSha256;
+        state.externallyChanged = false;
+        state.pdf = null;
+        applyGeometry(report);
+        state.savedOptions = editableOptions();
+        updateActions();
+        preview.setZoom(Number(ui.zoom.value));
+        preview.setShowAll(ui.showAll.checked);
         ui.name.textContent = path.split(/[\\/]/).pop();
         state.path = path;
         ui.pathLabel.textContent = path;
@@ -337,7 +259,7 @@ async function openDocument(path) {
             nextUrl.searchParams.set('parentOrigin', hostedParent.parentOrigin);
         }
         history.replaceState(null, '', nextUrl);
-        showNotice(`Rendered ${result.pageCount} page${result.pageCount === 1 ? '' : 's'}${timingLabel(result)}. Hover a page and click a spot to place a break.`);
+        showNotice(`Rendered ${report.pageCount} page${report.pageCount === 1 ? '' : 's'}. Hover a page and click a spot to place a break.`);
     } catch (error) {
         showNotice(error.message, 'error');
     } finally {
@@ -376,18 +298,88 @@ async function save() {
         state.savedOptions = editableOptions();
         saved = true;
 
-        const rendered = await api('render', { token: state.token, ...editableOptions() });
-        applyRender(rendered);
-        showNotice('Saved print settings to the document and verified the rendered pages.');
+        showNotice('Saved print settings to the document. Checking the printed pages…');
+        const verified = await api('verify', { token: state.token, ...editableOptions() });
+        reportVerification(verified);
+        if (!hostedParent) return;
+        // The host is told where the saved document's PDF is.
+        showNotice('Saved. Printing the PDF for chat…');
+        const pdf = await api('pdf', { token: state.token, ...editableOptions() });
+        state.pdf = { options: JSON.stringify(editableOptions()), url: pdf.url };
+        reportVerification(verified);
         try {
-            notifyHost('saved', { path: state.path, sourceSha256: state.sourceSha256, pdfUrl: state.pdfUrl });
+            notifyHost('saved', { path: state.path, sourceSha256: state.sourceSha256, pdfUrl: pdf.url });
         } catch (error) {
             showNotice(`Print settings saved, but chat notification failed: ${error.message}`, 'error');
         }
     } catch (error) {
         showNotice(saved
-            ? `Print settings saved, but rendering failed; chat was not notified: ${error.message}`
+            ? `Print settings saved, but verification failed; chat was not notified: ${error.message}`
             : error.message, 'error');
+    } finally {
+        setBusy(false);
+    }
+}
+
+// The preview is the browser's own pagination; the PDF is the backend's
+// Chromium. Saving compares them, so a divergence is said out loud instead of
+// being discovered on paper.
+function reportVerification(verified) {
+    if (verified.externallyChanged) {
+        state.externallyChanged = true;
+        updateActions();
+        showNotice('The source changed on disk. Reopen before saving.', 'warning');
+        return;
+    }
+    for (const warning of verified.warnings ?? []) console.warn(warning);
+    const local = new Map(state.targets.map((target) => [target.id, target]));
+    let moved = 0;
+    let worst = 0;
+    for (const target of verified.targets) {
+        const mine = local.get(target.id);
+        if (!mine) continue;
+        if (mine.page !== target.page) {
+            moved += 1;
+            continue;
+        }
+        worst = Math.max(worst, Math.abs(mine.y - target.y));
+    }
+    const pages = verified.pageCount === state.pageCount
+        ? ''
+        : ` The PDF has ${verified.pageCount} pages, the preview ${state.pageCount}.`;
+    if (moved || verified.pageCount !== state.pageCount) {
+        showNotice(`Saved, but the printed PDF differs from the preview at ${moved} break target(s).${pages} The PDF is authoritative.`, 'warning');
+        return;
+    }
+    showNotice(`Saved and verified against the printed PDF (${verified.pageCount} pages, largest offset ${(worst * 100).toFixed(1)}% of a page).`);
+}
+
+// The deliverable carries the original images, so it is printed only when
+// wanted — for an illustrated document that is seconds, not the fraction a
+// page edit takes.
+async function openPdf() {
+    if (state.busy || !state.token) return;
+    const options = JSON.stringify(editableOptions());
+    if (state.pdf?.options === options) {
+        window.open(state.pdf.url, '_blank', 'noopener');
+        return;
+    }
+    // Opened inside the click, while the browser still allows a new tab; the
+    // PDF takes the tab over once it exists.
+    const tab = window.open('about:blank', '_blank');
+    if (tab) {
+        tab.document.title = 'Preparing PDF';
+        tab.document.body.textContent = 'Preparing the PDF…';
+    }
+    setBusy(true, 'Printing the PDF with the original images…');
+    try {
+        const result = await api('pdf', { token: state.token, ...editableOptions() });
+        state.pdf = { options, url: result.url };
+        showNotice(tab ? 'The PDF is open in a new tab.' : 'The PDF is ready — click PDF again to open it.');
+        if (tab) tab.location.replace(result.url);
+    } catch (error) {
+        if (tab) tab.close();
+        showNotice(error.message, 'error');
     } finally {
         setBusy(false);
     }
@@ -409,16 +401,12 @@ ui.sectionPages.addEventListener('change', () => {
     updateActions();
     render();
 });
-ui.zoom.addEventListener('change', () => ui.pages.style.setProperty('--paper-width', `${ui.zoom.value}px`));
-ui.showAll.addEventListener('change', () => ui.pages.classList.toggle('show-all', ui.showAll.checked));
+ui.zoom.addEventListener('change', () => previewWindow().setZoom(Number(ui.zoom.value)));
+ui.showAll.addEventListener('change', () => previewWindow().setShowAll(ui.showAll.checked));
 // Off on load. Chromium restores form-control state across reloads, so the
 // markup default alone is not enough for a review-only toggle.
 ui.showAll.checked = false;
-ui.pages.classList.remove('show-all');
-ui.pdf.addEventListener('click', () => {
-    const href = ui.pdf.dataset.href;
-    if (href) window.open(href, '_blank', 'noopener');
-});
+ui.pdf.addEventListener('click', openPdf);
 ui.save.addEventListener('click', save);
 window.addEventListener('pagehide', () => {
     if (!state.token) return;

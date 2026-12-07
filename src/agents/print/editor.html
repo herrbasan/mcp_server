@@ -24,10 +24,6 @@
 </section>
 
 <main id="workspace" class="workspace" hidden>
-    <aside class="thumbnail-pane" aria-label="PDF pages">
-        <div class="pane-label">Pages</div>
-        <div id="thumbnails" class="thumbnails"></div>
-    </aside>
     <section class="preview-pane" aria-label="Page break editor">
         <div class="preview-heading">
             <div class="print-options">
@@ -72,7 +68,7 @@
                 </nui-select>
             </div>
         </div>
-        <div id="pages" class="pages"></div>
+        <iframe id="preview" class="preview" src="/print/preview.html" title="Page break preview"></iframe>
     </section>
 </main>
 

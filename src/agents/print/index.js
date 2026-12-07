@@ -7,6 +7,9 @@ import { fork } from 'child_process';
 import { createRequire } from 'module';
 import puppeteer from 'puppeteer';
 import { initEditor, shutdownEditor } from './editor-api.js';
+import { chromeTemplate, fitChromeMargins, lengthToMm, pageDimensions, PX_PER_MM } from './document.js';
+
+export { chromeTemplate };
 
 const require = createRequire(import.meta.url);
 
@@ -20,6 +23,19 @@ let conf;
 let server;
 let serverPort;
 const jobs = new Map();
+
+// The render page's own files, read once at start together with the code that
+// drives them. Read from disk per request they would pair whatever is on disk
+// now with the API of the last start, so an edit made while the server runs
+// half-applies — markers in a delivered PDF, a front end without its routes.
+// The render page and the editor preview share document.js; it is served next
+// to page.js so the page's own import resolves.
+const RENDER_FILES = {
+    'page.js': 'text/javascript; charset=utf-8',
+    'document.js': 'text/javascript; charset=utf-8',
+    'print.css': 'text/css; charset=utf-8'
+};
+const renderAssets = {};
 
 const MIME = {
     '.css': 'text/css; charset=utf-8',
@@ -91,7 +107,12 @@ async function handleRequest(req, res) {
             return;
         }
         if (url.pathname.startsWith('/agent/')) {
-            serveFile(res, confined(__dirname, decodeURIComponent(url.pathname.slice(7))));
+            const name = decodeURIComponent(url.pathname.slice(7));
+            if (!(name in renderAssets)) {
+                res.writeHead(404).end('not found');
+                return;
+            }
+            res.writeHead(200, { 'content-type': RENDER_FILES[name], 'cache-control': 'no-store' }).end(renderAssets[name]);
             return;
         }
         const render = /^\/render\/([0-9a-f-]+)$/.exec(url.pathname);
@@ -130,7 +151,6 @@ export async function init(context) {
     conf = {
         folder: 'prints',
         maxPages: 100,
-        inlinePreviewLimit: 8,
         previewWidth: 1240,
         previewTimeoutMs: 120000,
         chromeGapMm: 8,
@@ -151,6 +171,7 @@ export async function init(context) {
     }
     outputRoot = path.join(storageRoot, conf.folder);
     fs.mkdirSync(outputRoot, { recursive: true });
+    for (const name of Object.keys(RENDER_FILES)) renderAssets[name] = fs.readFileSync(path.join(__dirname, name));
     const parentOrigins = (conf.parentOrigins ?? []).map((value) => {
         const origin = new URL(value);
         if ((origin.protocol !== 'http:' && origin.protocol !== 'https:') || origin.origin !== value) {
@@ -165,12 +186,23 @@ export async function init(context) {
         server.listen(0, '127.0.0.1', resolve);
     });
     serverPort = server.address().port;
-    initEditor(context, { renderDocument, createRenderSession, resolveExisting, storageRoot, outputRoot, nuiRoot: NUI_ROOT, parentOrigins });
+    initEditor(context, {
+        createRenderSession,
+        resolveExisting,
+        storageRoot,
+        outputRoot,
+        nuiRoot: NUI_ROOT,
+        parentOrigins,
+        chromeInsetMm: conf.chromeInsetMm,
+        chromeGapMm: conf.chromeGapMm,
+        maxChromeFraction: conf.maxChromeFraction
+    });
     return { status: 'initialized', folder: conf.folder };
 }
 
 export async function shutdown() {
     await shutdownEditor();
+    killRasterWorker();
     if (!server) return;
     await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     server = null;
@@ -249,99 +281,92 @@ function pdfiumModulePath() {
     return resolved;
 }
 
-async function rasterize(pdfPath, folder, pages, width) {
-    const onlyPages = pages ? pages.map((page) => page - 1) : [];
-    const limit = pages ? pages.length : conf.maxPages + 1;
-    const job = { pdfPath, outputDir: folder, dllDir: pdfiumDir(), modulePath: pdfiumModulePath(), width, limit, onlyPages };
-    const rendered = await new Promise((resolve, reject) => {
-        const child = fork(path.join(__dirname, 'pdfium-worker.js'), { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
-        let stderr = '';
-        let settled = false;
+// ── PDFium raster worker ──────────────────────────────────────────────────
+// PDFium binds once per process, so all rasterization runs in one long-lived
+// worker that every job reuses. Jobs are serialized: the work is CPU-bound, so
+// concurrent jobs would only compete and peak in memory.
+const RASTER_IDLE_MS = 5 * 60 * 1000;
+const rasterState = { worker: null, nextId: 1, idleTimer: null };
+let rasterQueue = Promise.resolve();
+
+function spawnRasterWorker() {
+    const child = fork(path.join(__dirname, 'pdfium-worker.js'), { stdio: ['ignore', 'ignore', 'pipe', 'ipc'], serialization: 'advanced' });
+    const worker = { child, pending: new Map(), failure: null, stderr: '' };
+    rasterState.worker = worker;
+    child.stderr.on('data', (chunk) => { worker.stderr = (worker.stderr + chunk.toString()).slice(-8192); });
+    // A dead worker takes every job it still holds with it, and only those:
+    // pending jobs belong to the worker they were sent to.
+    const failPending = (error) => {
+        clearTimeout(rasterState.idleTimer);
+        if (rasterState.worker === worker) rasterState.worker = null;
+        const pending = [...worker.pending.entries()];
+        worker.pending.clear();
+        for (const [, job] of pending) {
+            clearTimeout(job.timer);
+            job.reject(new Error(`${job.tool}: ${error.message}`));
+        }
+    };
+    child.on('message', (message) => {
+        const job = worker.pending.get(message.id);
+        if (!job) return;
+        worker.pending.delete(message.id);
+        clearTimeout(job.timer);
+        // Structured cloning delivers a Buffer as a plain Uint8Array.
+        if (message.ok) job.resolve(message.pages.map((page) => ({ page: page.page, png: Buffer.from(page.png.buffer, page.png.byteOffset, page.png.byteLength) })));
+        else job.reject(new Error(`${job.tool}: ${message.error}`));
+        if (rasterState.worker === worker && !worker.pending.size) scheduleRasterIdle();
+    });
+    child.on('exit', (code, signal) => failPending(worker.failure
+        ?? new Error(`PDFium worker exited (code ${code ?? signal})${worker.stderr.trim() ? `: ${worker.stderr.trim()}` : ''}`)));
+    child.on('error', failPending);
+    return worker;
+}
+
+function scheduleRasterIdle() {
+    clearTimeout(rasterState.idleTimer);
+    rasterState.idleTimer = setTimeout(killRasterWorker, RASTER_IDLE_MS);
+    rasterState.idleTimer.unref();
+}
+
+function killRasterWorker() {
+    clearTimeout(rasterState.idleTimer);
+    const worker = rasterState.worker;
+    rasterState.worker = null;
+    if (worker) worker.child.kill();
+}
+
+function rasterJob(tool, pdfBytes, { width, pages, limit }) {
+    return new Promise((resolve, reject) => {
+        const modulePath = pdfiumModulePath();
+        const worker = rasterState.worker ?? spawnRasterWorker();
+        clearTimeout(rasterState.idleTimer);
+        const id = rasterState.nextId++;
+        // A wedged native call cannot be interrupted; the worker is replaced.
         const timer = setTimeout(() => {
-            if (settled) return;
-            settled = true;
-            child.kill();
-            reject(new Error(`print.preview: PDFium worker timed out after ${conf.previewTimeoutMs}ms`));
+            worker.failure = new Error(`PDFium raster timed out after ${conf.previewTimeoutMs}ms`);
+            if (rasterState.worker === worker) rasterState.worker = null;
+            worker.child.kill();
         }, conf.previewTimeoutMs);
-        child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
-        child.once('error', (error) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            reject(error);
-        });
-        child.once('message', (message) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            if (message.ok) resolve(message.pages);
-            else reject(new Error(message.error));
-        });
-        child.once('exit', (code) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            reject(new Error(`print.preview: PDFium worker exited (${code})${stderr ? `: ${stderr.trim()}` : ''}`));
-        });
-        child.send(job);
-    });
-    if (pages && rendered.length !== pages.length) {
-        const found = new Set(rendered.map((page) => page.page));
-        const missing = pages.filter((page) => !found.has(page));
-        throw new Error(`print.preview: page(s) out of range: ${missing.join(', ')}`);
-    }
-    if (!pages && rendered.length > conf.maxPages) {
-        throw new Error(`print.render: PDF exceeds the ${conf.maxPages}-page preview limit; raise agents.print.maxPages`);
-    }
-    return rendered.map((page) => {
-        const absolute = path.join(folder, page.filename);
-        return { page: page.page, path: storageRelative(absolute), absolute };
+        worker.pending.set(id, { tool, resolve, reject, timer });
+        worker.child.send({ id, modulePath, dllDir: pdfiumDir(), pdf: pdfBytes, width, onlyPages: pages ? pages.map((page) => page - 1) : [], limit });
     });
 }
 
-export function chromeTemplate(html, slot, margin, style, chrome) {
-    if (!html) return '<div></div>';
-    if (!chrome?.background || !chrome?.color || !chrome?.secondary) {
-        throw new Error('print: resolved chrome colours (background, color, secondary) are required to build the header/footer template');
-    }
-    // A background on the template's html/body paints the entire PDF page and
-    // hides the document. Only the chrome containers may carry a background.
-    const font = style === 'classic' ? 'Georgia,serif' : style === 'minimal' ? 'Arial,sans-serif' : '"Segoe UI",Arial,sans-serif';
-    const withPageFields = html
-        .replaceAll('{{pages}}', '<span class="totalPages"></span>')
-        .replaceAll('{{page}}', '<span class="pageNumber"></span>');
-    return `<!doctype html><html><head><style>
-html,body{margin:0;padding:0;background:transparent;font-family:${font};font-size:8px;color:${chrome.color};print-color-adjust:exact;-webkit-print-color-adjust:exact}
-.print-chrome{box-sizing:border-box;width:100%;line-height:1.25;letter-spacing:.025em;background:${chrome.background}!important}
-.print-chrome *{box-sizing:border-box;margin:0;padding:0;border:0;font:inherit;color:inherit;background:transparent}
-.print-chrome .header,.print-chrome .footer{width:100%;padding:3mm ${margin.right} 3mm ${margin.left};background:${chrome.background}!important}
-.print-chrome .header{text-align:left;border-bottom:.6px solid #c4cfd6;margin-top:-${conf.chromeInsetMm}mm;padding-top:calc(3mm + ${conf.chromeInsetMm}mm)}
-.print-chrome .header p+p{margin-top:1mm;color:${chrome.secondary};font-size:7.5px}
-.print-chrome .header p:first-child{font-size:9px;font-weight:600}
-.print-chrome .footer{display:flex;justify-content:space-between;gap:12px;text-align:left;border-top:.6px solid #d2d9de;margin-bottom:-${conf.chromeInsetMm}mm;padding-bottom:calc(3mm + ${conf.chromeInsetMm}mm)}
-.print-chrome .footer .nui-blocks-block{display:flex;justify-content:space-between;gap:12px;width:100%}
-.print-chrome .footer p:last-child{text-align:right;white-space:nowrap}
-</style></head><body><div class="print-chrome"><div class="${slot}">${withPageFields}</div></div></body></html>`;
+// Rasterizes 1-based pages of a PDF; `pages` null means every page up to
+// `limit`. A page that does not exist is simply absent from the result.
+function rasterPages(tool, pdfBytes, selection) {
+    const run = rasterQueue.then(() => rasterJob(tool, pdfBytes, selection));
+    rasterQueue = run.then(() => undefined, () => undefined);
+    return run;
 }
 
-const PAGE_SIZES_MM = {
-    A4: [210, 297],
-    A5: [148, 210],
-    Letter: [215.9, 279.4],
-    Legal: [215.9, 355.6]
-};
-const PX_PER_MM = 96 / 25.4;
-
-function lengthToMm(value) {
-    const match = /^(\d+(?:\.\d+)?)(mm|cm|in|px)$/.exec(value);
-    if (!match) throw new Error(`print.render: cannot convert margin "${value}" to millimetres`);
-    const amount = Number(match[1]);
-    return amount * ({ mm: 1, cm: 10, in: 25.4, px: 1 / PX_PER_MM }[match[2]]);
-}
-
-function pageDimensions(options) {
-    const [width, height] = PAGE_SIZES_MM[options.format];
-    return options.orientation === 'landscape' ? [height, width] : [width, height];
+function writePageImages(folder, images) {
+    fs.mkdirSync(folder, { recursive: true });
+    return images.map(({ page, png }) => {
+        const absolute = path.join(folder, `page-${String(page).padStart(3, '0')}.png`);
+        fs.writeFileSync(absolute, png);
+        return { page, path: storageRelative(absolute) };
+    });
 }
 
 async function measureChrome(browser, html, slot, options) {
@@ -350,7 +375,7 @@ async function measureChrome(browser, html, slot, options) {
     const measure = await browser.newPage();
     try {
         await measure.setViewport({ width: Math.round(pageWidth * PX_PER_MM), height: 600 });
-        await measure.setContent(chromeTemplate(html, slot, options.margin, options.style, options.chrome), { waitUntil: 'load' });
+        await measure.setContent(chromeTemplate(html, slot, options.margin, options.style, options.chrome, { chromeInsetMm: conf.chromeInsetMm }), { waitUntil: 'load' });
         const height = await measure.$eval('.print-chrome', (element) => element.getBoundingClientRect().height);
         // Negative margins extend the bleed visually but do not cancel the added
         // padding in getBoundingClientRect(); remove that padding for page fitting.
@@ -362,53 +387,62 @@ async function measureChrome(browser, html, slot, options) {
 
 async function fitChrome(page, browser, rendered) {
     const options = rendered.options;
-    const [, pageHeight] = pageDimensions(options);
-    for (const [slot, side] of [['header', 'top'], ['footer', 'bottom']]) {
-        const height = await measureChrome(browser, rendered.chrome[slot], slot, options);
-        if (!height) continue;
-        const required = height + conf.chromeInsetMm + conf.chromeGapMm;
-        if (required > pageHeight * conf.maxChromeFraction) {
-            throw new Error(`print.render: ${slot} needs ${required.toFixed(1)}mm including body gap, exceeding the ${(conf.maxChromeFraction * 100).toFixed(0)}% page-height limit`);
-        }
-        if (required > lengthToMm(options.margin[side])) options.margin[side] = `${required.toFixed(2)}mm`;
-    }
+    const heights = {
+        header: await measureChrome(browser, rendered.chrome.header, 'header', options),
+        footer: await measureChrome(browser, rendered.chrome.footer, 'footer', options)
+    };
+    fitChromeMargins(options, heights, conf);
     await page.addStyleTag({
         content: `@page { size: ${options.format} ${options.orientation}; margin: ${options.margin.top} ${options.margin.right} ${options.margin.bottom} ${options.margin.left}; }`
     });
 }
 
-function imageContent(previews) {
-    return previews.map((preview) => ({
-        type: 'image',
-        data: fs.readFileSync(preview.absolute).toString('base64'),
-        mimeType: 'image/png'
-    }));
+function imageContent(images) {
+    return images.map((image) => ({ type: 'image', data: image.png.toString('base64'), mimeType: 'image/png' }));
 }
 
 // Marker spans are absolutely positioned, so the probe PDF and the final PDF
 // paginate identically — which makes a text search on the probe a valid
 // geometry probe for the delivered pages, not just a page-number lookup.
-async function locateTargets(pdfBytes, targets) {
-    const marked = targets.filter((target) => target.marker);
-    if (!marked.length) return null;
+// Never occurs in extracted text: a query that only yields the page boxes.
+const ABSENT_QUERY = '\uFFFF';
+const ANY_PAGE = 0xffffffff;
 
+function pdfTextSearch(pdfBytes, queries) {
     const native = require(pdfiumModulePath());
+    return native.searchText(pdfBytes, pdfiumDir(), queries, ANY_PAGE).then(JSON.parse);
+}
+
+function countPages(pdfBytes) {
+    return pdfTextSearch(pdfBytes, [ABSENT_QUERY]).then((found) => found.pages.length);
+}
+
+function pageBox(box) {
+    return { width: Math.round(box.width * 100) / 100, height: Math.round(box.height * 100) / 100 };
+}
+
+async function measureTargets(pdfBytes, targets) {
+    const marked = targets.filter((target) => target.marker);
     if (process.env.PRINT_PROBE_PDF) fs.writeFileSync(process.env.PRINT_PROBE_PDF, pdfBytes);
-    const found = JSON.parse(await native.searchText(
-        pdfBytes,
-        pdfiumDir(),
-        marked.map((target) => target.marker),
-        conf.maxPages + 1
-    ));
+    const found = await pdfTextSearch(pdfBytes, marked.length ? marked.map((target) => target.marker) : [ABSENT_QUERY]);
+    const measure = { pageCount: found.pages.length, pageSize: pageBox(found.pages[0]) };
+    if (!marked.length) return measure;
+
     const boxes = new Map(found.pages.map((box) => [box.page, box]));
-    // First match wins. Marker texts share their whole prefix and differ only
+    // First match wins: marker texts share their whole prefix and differ only
     // in a trailing index, so "_1" also matches inside "_10".."_19"; taking the
     // last hit let a later spurious match overwrite the real one and moved a
-    // target to an unrelated page.
+    // target to an unrelated page. The marker text now ends in a separator, so
+    // a query can no longer match inside a longer marker — and a query that
+    // still matches twice has not been located unambiguously, which the caller
+    // is told instead of being handed a page that may be wrong.
     const hits = new Map();
+    const ambiguous = new Set();
     for (const hit of found.hits) {
-        if (!hits.has(hit.query)) hits.set(hit.query, hit);
+        if (hits.has(hit.query)) ambiguous.add(hit.query);
+        else hits.set(hit.query, hit);
     }
+    measure.ambiguous = ambiguous.size;
 
     for (const target of marked) {
         const hit = hits.get(target.marker);
@@ -439,52 +473,60 @@ async function locateTargets(pdfBytes, targets) {
             .filter((target) => target.marker || target.owner !== undefined)
             .map((target) => `${target.id}|${target.marker ? 'marked' : `owner:${target.owner}`}|p${target.page}:${target.y}`)));
     }
-    return found.pages.length;
+    return measure;
 }
+
+const positionOf = (target) => (target.page ? `p${target.page}@${Math.round(target.y * 100)}%` : 'unplaced');
 
 function targetLines(targets) {
     if (!targets.length) return ['Break targets: none (add id= to MD-Blocks directives to create semantic targets)'];
     return [
-        `Break targets (${targets.length}):`,
-        ...targets.map((target) => `  ${target.id}  ${target.kind}${target.preset ? `/${target.preset}` : ''}${target.heading ? ` — ${target.heading}` : ''}`)
+        `Break targets (${targets.length}; page@position on the page):`,
+        ...targets.map((target) => `  ${target.id}  ${target.kind}${target.preset ? `/${target.preset}` : ''}  ${positionOf(target)}${target.heading ? ` — ${target.heading}` : ''}`)
     ];
 }
 
-const BREAK_CLASS = { breakBefore: 'nui-print-break-before', breakAfter: 'nui-print-break-after' };
+// The textual stand-in for page pictures: what starts each page, how many
+// break targets sit on it, and where the last of them starts.
+function pageMapLines(targets, pageCount) {
+    const starting = new Map();
+    for (const target of targets) {
+        if (!target.page) continue;
+        if (!starting.has(target.page)) starting.set(target.page, []);
+        starting.get(target.page).push(target);
+    }
+    const lines = [`Page map (${pageCount} page${pageCount === 1 ? '' : 's'}; first target, targets on the page, position of the last):`];
+    for (let page = 1; page <= pageCount; page += 1) {
+        const list = starting.get(page);
+        if (!list) {
+            lines.push(`  p${page}  no break target starts here`);
+            continue;
+        }
+        const first = list[0];
+        const last = list[list.length - 1];
+        const label = (first.heading || first.text || '').slice(0, 48);
+        lines.push(`  p${page}  ${String(list.length).padStart(2)} targets  last at ${String(Math.round(last.y * 100)).padStart(3)}%  ${first.id}${label ? `  ${label}` : ''}`);
+    }
+    return lines;
+}
 
 async function printPdf(page, rendered) {
     return page.pdf({
         printBackground: true,
         preferCSSPageSize: true,
         displayHeaderFooter: Boolean(rendered.chrome.header || rendered.chrome.footer),
-        headerTemplate: chromeTemplate(rendered.chrome.header, 'header', rendered.options.margin, rendered.options.style, rendered.options.chrome),
-        footerTemplate: chromeTemplate(rendered.chrome.footer, 'footer', rendered.options.margin, rendered.options.style, rendered.options.chrome)
+        headerTemplate: chromeTemplate(rendered.chrome.header, 'header', rendered.options.margin, rendered.options.style, rendered.options.chrome, { chromeInsetMm: conf.chromeInsetMm }),
+        footerTemplate: chromeTemplate(rendered.chrome.footer, 'footer', rendered.options.margin, rendered.options.style, rendered.options.chrome, { chromeInsetMm: conf.chromeInsetMm })
     });
 }
 
-// Rewrites break classes in place. Reusing a loaded page is what makes a break
-// toggle cheap: the markdown parse, font loading and image decoding that cost
-// ~1.3 s happen once per document, not once per click. The checks mirror
-// page.js so an unknown ID fails the same way whether it arrives at load or
-// during a warm render.
+// Rewrites break classes in place, in the page's own shared implementation, so
+// an unknown ID fails the same way whether it arrives at load or on a warm
+// render.
 async function applyBreaks(page, options) {
-    await page.evaluate(({ breakBefore, breakAfter, breakClass }) => {
-        for (const element of document.querySelectorAll(`.${breakClass.breakBefore}, ${breakClass.breakAfter}`)) {
-            element.classList.remove(breakClass.breakBefore, breakClass.breakAfter);
-        }
-        for (const [ids, className] of [[breakBefore, breakClass.breakBefore], [breakAfter, breakClass.breakAfter]]) {
-            for (const id of ids) {
-                const matches = [...document.querySelectorAll('[id]')].filter((element) => element.id === id);
-                if (matches.length !== 1) {
-                    throw new Error(`print.render: break target "${id}" resolves to ${matches.length} elements; expected exactly one element`);
-                }
-                matches[0].classList.add(className);
-            }
-        }
-    }, {
+    await page.evaluate((value) => window.__PRINT_SET_BREAKS__(value), {
         breakBefore: options.breakBefore ?? [],
-        breakAfter: options.breakAfter ?? [],
-        breakClass: BREAK_CLASS
+        breakAfter: options.breakAfter ?? []
     });
 }
 
@@ -533,8 +575,33 @@ async function openPrintPage({ source, baseDir, options }) {
     }
 }
 
-async function paginate(runtime, source, options, { preview, requestedPages, width, outputFolder, name, sourcePath, warm }) {
-    const { page, rendered } = runtime;
+// One Chromium print in one body mode. The mode is a body class, so a pass
+// never alters the DOM the next pass needs.
+async function printPass(page, rendered, bodyClass) {
+    await page.evaluate((name) => document.body.classList.add(name), bodyClass);
+    try {
+        return await printPdf(page, rendered);
+    } finally {
+        // Unwinding from a failed print: the print's error is the one to report.
+        await page.evaluate((name) => document.body.classList.remove(name), bodyClass).catch(() => {});
+    }
+}
+
+// `original` prints the images as authored. `display` swaps large opaque
+// rasters for same-size JPEG copies: Chromium embeds a JPEG source as is, but
+// re-encodes anything else losslessly, which is what makes an illustrated
+// document cost seconds per print. Reports whether anything was swapped.
+async function printPictures(runtime, images) {
+    runtime.swapped = await runtime.page.evaluate((mode) => window.__PRINT_SET_IMAGES__(mode), images);
+    return printPass(runtime.page, runtime.rendered, 'print-deliver');
+}
+
+// One pagination of the loaded page. The page map comes first and without
+// pictures: a hidden image keeps its box, so the image-free probe paginates
+// exactly like the printed page at a fraction of its cost. Pictures are
+// printed afterwards, for whichever purpose asked for them — `probe` stops
+// after the measurement, which is all a caller comparing pagination needs.
+async function paginate(runtime, source, options, { pictures, warm }) {
     const started = warm ? Date.now() : runtime.startedAt;
     const timings = {};
     const mark = (phase) => { timings[phase] = Date.now() - started; };
@@ -551,69 +618,89 @@ async function paginate(runtime, source, options, { preview, requestedPages, wid
     // A page resolves its own breaks from frontmatter + the request when it
     // loads; only an explicit array means "replace them now". Without this a
     // warm render with no break arguments would wipe the authored breaks.
-    if (options.breakBefore !== undefined || options.breakAfter !== undefined) await applyBreaks(page, options);
-    const effective = {
-        ...rendered.options,
-        breakBefore: options.breakBefore ?? rendered.options.breakBefore,
-        breakAfter: options.breakAfter ?? rendered.options.breakAfter
-    };
-    let pdfBytes = await printPdf(page, rendered);
+    if (options.breakBefore !== undefined || options.breakAfter !== undefined) await applyBreaks(runtime.page, options);
+    const probe = await printPass(runtime.page, runtime.rendered, 'print-probe');
     mark('pdf');
-    let mappedPageCount = null;
-    if (options.mapTargets) {
-        mappedPageCount = await locateTargets(pdfBytes, rendered.targets);
-        mark('geometry');
-        // display:none keeps the markers out of the text layer without touching
-        // layout, so the delivered PDF stays free of probe text.
-        await page.evaluate(() => document.body.classList.add('print-deliver'));
-        try {
-            pdfBytes = await printPdf(page, rendered);
-        } finally {
-            await page.evaluate(() => document.body.classList.remove('print-deliver'));
+    const { pageCount, pageSize, ambiguous } = await measureTargets(probe, runtime.rendered.targets);
+    mark('geometry');
+    if (ambiguous) {
+        runtime.warnings.push(`print.render: ${ambiguous} break target marker(s) matched more than once in the PDF text layer; their page positions may be wrong`);
+    }
+    const probeOnly = pictures === 'probe';
+    let pdf = probe;
+    if (!probeOnly) {
+        pdf = await printPictures(runtime, pictures);
+        const printedPages = await countPages(pdf);
+        if (printedPages !== pageCount) {
+            throw new Error(`print.render: pagination changed between the geometry probe and the printed PDF (${pageCount} vs ${printedPages} pages)`);
         }
         mark('pdfFinal');
     }
-
-    const folder = outputFolder ? path.resolve(outputFolder) : uniqueFolder(slugify(name ?? (sourcePath ? path.basename(sourcePath, path.extname(sourcePath)) : 'document')));
-    const pdfPath = path.join(folder, 'document.pdf');
-    fs.mkdirSync(folder, { recursive: true });
-    fs.writeFileSync(pdfPath, pdfBytes);
-
-    let previews = [];
-    if (preview) {
-        if (outputFolder) fs.rmSync(path.join(folder, 'pages'), { recursive: true, force: true });
-        previews = await rasterize(pdfPath, path.join(folder, 'pages'), null, previewWidth(width));
-    }
-    mark('raster');
-    const pageCount = preview ? previews.length : null;
-    if (mappedPageCount !== null && preview && pageCount !== mappedPageCount) {
-        throw new Error(`print.render: target mapping changed pagination (${mappedPageCount} marked pages, ${pageCount} final pages)`);
-    }
-    const selected = preview
-        ? (requestedPages ?? previews.slice(0, conf.inlinePreviewLimit).map((item) => item.page))
-        : [];
-    const missing = selected.filter((number) => !previews.some((item) => item.page === number));
-    if (missing.length) throw new Error(`print.render: requested preview page(s) out of range: ${missing.join(', ')}`);
-
-    const manifest = {
-        source: sourcePath ?? null,
+    runtime.pictures = pdf;
+    runtime.probeOnly = probeOnly;
+    return {
+        started,
         sourceSha256: crypto.createHash('sha256').update(source).digest('hex'),
-        renderer: 'nui_wc2/NUI/nui.js',
-        createdAt: new Date().toISOString(),
-        pdf: storageRelative(pdfPath),
+        options: {
+            ...runtime.rendered.options,
+            breakBefore: options.breakBefore ?? runtime.rendered.options.breakBefore,
+            breakAfter: options.breakAfter ?? runtime.rendered.options.breakAfter
+        },
+        chrome: runtime.rendered.chrome,
+        targets: runtime.rendered.targets.map(({ marker, ...target }) => target),
         pageCount,
-        options: effective,
-        chrome: rendered.chrome,
-        breakBefore: effective.breakBefore,
-        breakAfter: effective.breakAfter,
-        targets: rendered.targets.map(({ marker, ...target }) => target),
-        previews: previews.map(({ page: number, path: previewPath }) => ({ page: number, path: previewPath })),
+        pageSize,
+        pdf,
+        inline: [],
         timings,
         warnings: runtime.warnings.slice(warningStart)
     };
+}
+
+// Writes the deliverables of a render: the PDF, the sidecar and, when asked
+// for, page images — every page (`raster: 'all'`) or the selected few.
+async function persist(result, { sourcePath, name, raster, inline, width }) {
+    const folder = uniqueFolder(slugify(name ?? (sourcePath ? path.basename(sourcePath, path.extname(sourcePath)) : 'document')));
+    const pdfPath = path.join(folder, 'document.pdf');
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(pdfPath, result.pdf);
+
+    let previews = [];
+    if (raster === 'all' || raster?.length) {
+        fs.rmSync(path.join(folder, 'pages'), { recursive: true, force: true });
+        const images = await rasterPages('print.render', result.pdf, raster === 'all'
+            ? { width: previewWidth(width), limit: conf.maxPages + 1 }
+            : { width: previewWidth(width), pages: raster });
+        if (raster === 'all' && images.length > conf.maxPages) {
+            throw new Error(`print.render: PDF exceeds the ${conf.maxPages}-page limit for writing every page image; raise agents.print.maxPages, or name the pages you need`);
+        }
+        const wanted = inline?.length ? inline : raster === 'all' ? [] : raster;
+        const missing = wanted.filter((page) => !images.some((image) => image.page === page));
+        if (missing.length) throw new Error(`print.render: requested page image(s) out of range: ${missing.join(', ')}`);
+        previews = writePageImages(path.join(folder, 'pages'), images);
+        result.inline = images.filter((image) => inline?.includes(image.page));
+        result.timings.raster = Date.now() - result.started;
+    }
+    const manifest = {
+        source: sourcePath ?? null,
+        sourceSha256: result.sourceSha256,
+        renderer: 'nui_wc2/NUI/nui.js',
+        createdAt: new Date().toISOString(),
+        pdf: storageRelative(pdfPath),
+        pageCount: result.pageCount,
+        pageSize: result.pageSize,
+        options: result.options,
+        chrome: result.chrome,
+        breakBefore: result.options.breakBefore,
+        breakAfter: result.options.breakAfter,
+        targets: result.targets,
+        previews,
+        timings: result.timings,
+        warnings: result.warnings
+    };
     const manifestPath = path.join(folder, 'render.json');
     fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
-    return { manifest, manifestPath, previews, selected };
+    return { manifest, manifestPath };
 }
 
 // A render session owns one Chromium page for one document. Break-only changes
@@ -624,7 +711,6 @@ export async function createRenderSession(args = {}) {
     if (Boolean(args.path) === Boolean(args.markdown)) throw new Error('print.render: provide exactly one of path or markdown');
     const sourcePath = args.path ? resolveExisting(args.path, 'print.render') : null;
     const baseDir = sourcePath ? path.dirname(sourcePath) : resolveBase(args.basePath);
-    const mapTargets = Boolean(args._mapTargets);
     let runtime = null;
     let signature = null;
 
@@ -664,10 +750,25 @@ export async function createRenderSession(args = {}) {
     };
 
     return {
+        // extra.pictures is `original` (the deliverable) or `display` (what an
+        // editor shows). extra.persist names the output to write; without it
+        // the render stays in memory.
         async render(options, extra = {}) {
-            const merged = { ...options, mapTargets };
-            const { source, warm } = await ensure(merged);
-            return paginate(runtime, source, merged, { ...extra, sourcePath, warm });
+            const { source, warm } = await ensure(options);
+            const result = await paginate(runtime, source, options, { pictures: extra.pictures ?? 'original', warm });
+            if (!extra.persist) return result;
+            const persisted = await persist(result, { ...extra.persist, sourcePath });
+            return { ...result, ...persisted };
+        },
+        // The deliverable for the pagination last rendered: the pictures
+        // already printed, unless the display mode swapped images — then the
+        // page is printed again from the originals.
+        async originals() {
+            if (!runtime) throw new Error('print.render: nothing has been rendered in this session');
+            if (runtime.probeOnly) throw new Error('print.render: the last render measured pagination only; render with pictures to print the deliverable');
+            if (!runtime.swapped) return runtime.pictures;
+            runtime.pictures = await printPictures(runtime, 'original');
+            return runtime.pictures;
         },
         close
     };
@@ -677,9 +778,7 @@ export async function renderDocument(args = {}) {
     if (args.chrome !== undefined) {
         throw new Error('print.render: chrome is document-defined — set print.chrome in the document frontmatter, not as a render argument');
     }
-    const preview = args.preview !== false;
     const requestedPages = pageSelection(args.pages);
-    if (!preview && requestedPages) throw new Error('print.render: pages requires preview=true');
     const options = {
         style: args.style,
         format: args.format,
@@ -687,17 +786,17 @@ export async function renderDocument(args = {}) {
         margin: args.margin,
         sectionPages: args.sectionPages,
         breakBefore: args.breakBefore === undefined ? undefined : stringArray(args.breakBefore, 'breakBefore'),
-        breakAfter: args.breakAfter === undefined ? undefined : stringArray(args.breakAfter, 'breakAfter'),
-        mapTargets: Boolean(args._mapTargets)
+        breakAfter: args.breakAfter === undefined ? undefined : stringArray(args.breakAfter, 'breakAfter')
     };
     const session = await createRenderSession(args);
     try {
         return await session.render(options, {
-            preview,
-            requestedPages,
-            width: args.width,
-            outputFolder: args._outputFolder,
-            name: args.name
+            persist: {
+                name: args.name,
+                raster: args.preview === true ? 'all' : requestedPages,
+                inline: requestedPages,
+                width: args.width
+            }
         });
     } finally {
         await session.close();
@@ -705,25 +804,24 @@ export async function renderDocument(args = {}) {
 }
 
 export async function print_render(args = {}) {
-    const { manifest, manifestPath, previews, selected } = await renderDocument(args);
+    const { manifest, manifestPath, inline } = await renderDocument(args);
     const lines = [
         `PDF       ${manifest.pdf}`,
         `manifest  ${storageRelative(manifestPath)}`,
-        `pages     ${manifest.pageCount ?? 'not rasterized (preview=false)'}`,
+        `pages     ${manifest.pageCount} (${manifest.pageSize.width}x${manifest.pageSize.height} pt)`,
         `format    ${manifest.options.format} ${manifest.options.orientation}`,
         `style     ${manifest.options.style}`,
         `chrome    background=${manifest.options.chrome.background} color=${manifest.options.chrome.color}${manifest.options.chrome.secondary === manifest.options.chrome.color ? '' : ` secondary=${manifest.options.chrome.secondary}`}`,
         `margins   top=${manifest.options.margin.top} bottom=${manifest.options.margin.bottom} (auto-fitted to chrome)`,
         `breaks    before=[${manifest.breakBefore.join(', ')}] after=[${manifest.breakAfter.join(', ')}] sectionPages=${manifest.options.sectionPages}`
     ];
-    if (manifest.pageCount !== null) {
-        const previewFolder = path.dirname(manifest.previews[0].path).replaceAll('\\', '/');
-        lines.push(`previews  ${previewFolder} (inline: ${selected.join(', ')})`);
+    if (manifest.previews.length) {
+        const written = manifest.previews.length === manifest.pageCount ? 'every page' : `${manifest.previews.length} page(s)`;
+        lines.push(`images    ${path.dirname(manifest.previews[0].path).replaceAll('\\', '/')} — ${written} written, ${inline.length} attached inline`);
     }
-    lines.push('', ...targetLines(manifest.targets));
+    lines.push('', ...pageMapLines(manifest.targets, manifest.pageCount), '', ...targetLines(manifest.targets));
     if (manifest.warnings.length) lines.push('', 'Renderer warnings:', ...manifest.warnings.map((warning) => `  ${warning}`));
 
-    const inline = previews.filter((item) => selected.includes(item.page));
     const ui = manifest.source ? {
         label: 'Edit page breaks',
         url: `/print?path=${encodeURIComponent(storageRelative(manifest.source))}`,
@@ -737,18 +835,15 @@ export async function print_preview(args = {}) {
     const pdfBytes = fs.readFileSync(pdfPath);
     if (pdfBytes.subarray(0, 5).toString() !== '%PDF-') throw new Error(`print.preview: not a PDF: ${args.path}`);
     const pages = pageSelection(args.pages, [1]);
+    const images = await rasterPages('print.preview', pdfBytes, { width: previewWidth(args.width), pages });
+    const missing = pages.filter((page) => !images.some((image) => image.page === page));
+    if (missing.length) throw new Error(`print.preview: page(s) out of range: ${missing.join(', ')}`);
     const folder = uniqueFolder(slugify(args.name ?? `preview-${path.basename(pdfPath, path.extname(pdfPath))}`));
-    let previews;
-    try {
-        previews = await rasterize(pdfPath, folder, pages, previewWidth(args.width));
-    } catch (error) {
-        fs.rmSync(folder, { recursive: true, force: true });
-        throw error;
-    }
+    const previews = writePageImages(folder, images);
     const lines = [
         `PDF       ${args.path}`,
         `previews  ${storageRelative(folder)}`,
         ...previews.map((preview) => `  page ${preview.page}: ${preview.path}`)
     ];
-    return { content: [{ type: 'text', text: lines.join('\n') }, ...imageContent(previews)], isError: false };
+    return { content: [{ type: 'text', text: lines.join('\n') }, ...imageContent(images)], isError: false };
 }

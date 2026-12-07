@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MD-Blocks print preview</title>
+<link rel="stylesheet" href="/print/nui/css/nui-theme.css">
+<link rel="stylesheet" href="/print/print.css">
+<link rel="stylesheet" href="/print/preview.css">
+</head>
+<body>
+<!-- The measured flow: laid out once, never painted. Every page view and every
+     rail thumbnail is a clone of it, translated to its column. -->
+<div id="master" aria-hidden="true"><div id="output" class="print-flow"></div></div>
+<div class="workspace">
+    <nav id="rail" class="rail" aria-label="Pages"></nav>
+    <div id="pages" class="pages"></div>
+</div>
+<script type="module" src="/print/preview.js"></script>
+</body>
+</html>

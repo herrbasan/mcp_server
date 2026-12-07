@@ -267,9 +267,16 @@ hr {
     text-indent: 0;
 }
 
-/* The delivered PDF is printed with this class on <body>: display:none keeps
-   the probe markers out of the text layer without touching layout, so one
-   loaded page can serve both the measurement pass and the delivered file. */
+/* The geometry probe (body.print-probe) is printed without pictures. A hidden
+   image keeps its box, so the probe paginates exactly like the printed page
+   while costing a fraction of an illustrated document's print time. */
+.print-probe #output img {
+    visibility: hidden !important;
+}
+
+/* Every PDF that leaves the page is printed with this class on <body>:
+   display:none keeps the probe markers out of the text layer without touching
+   layout, so one loaded page serves both the measurement pass and the file. */
 .print-deliver .nui-print-target-marker {
     display: none !important;
 }

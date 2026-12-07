@@ -1,10 +1,10 @@
 {
     "agent": "print",
-    "description": "MD-Blocks to paginated PDF using the canonical nui_wc2 renderer. Supports semantic page-break controls, repeated document chrome, and exact PDF page rasters for visual review.",
+    "description": "MD-Blocks to paginated PDF using the canonical nui_wc2 renderer. Supports semantic page-break controls, repeated document chrome, a text page map of the pagination, and page images on demand.",
     "tools": [
         {
             "name": "print_render",
-            "description": "Render an MD-Blocks Markdown document through nui_wc2 to PDF in MCP storage. Use breakBefore/breakAfter with MD-Blocks IDs to adjust pagination; caller arrays override frontmatter print.breakBefore/print.breakAfter. preset=page-break and frontmatter print.sectionPages are also honoured. Frontmatter print.chrome ({ background, color }) sets the repeated header/footer colours; it is document-defined and cannot be passed as a render argument. With preview enabled (default), rasterizes the finished PDF through PDFium, writes every page PNG, and attaches selected pages so the model can inspect actual break points. Returns a render.json sidecar with the resolved options (including chrome) and the available break-target IDs. A human-facing direct page editor is available at /print.",
+            "description": "Render an MD-Blocks Markdown document through nui_wc2 to PDF in MCP storage. Use breakBefore/breakAfter with MD-Blocks IDs to adjust pagination; caller arrays override frontmatter print.breakBefore/print.breakAfter. preset=page-break and frontmatter print.sectionPages are also honoured. Frontmatter print.chrome ({ background, color }) sets the repeated header/footer colours; it is document-defined and cannot be passed as a render argument. The reply is text: a page map (what starts each page, where its last break target sits) and every break target with its page and vertical position — read pagination from that, not from pictures. Page images are made only for the pages named in pages and attached inline; preview=true additionally writes every page as a PNG (bounded by agents.print.maxPages). Use print.preview to look at pages of the PDF later without rendering again. Returns a render.json sidecar with the resolved options (including chrome) and the break targets. A human-facing direct page editor is available at /print.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -25,9 +25,9 @@
                     "breakBefore": { "type": "array", "items": { "type": "string" }, "description": "MD-Blocks IDs that must start a new page. Unknown or duplicate targets fail loudly." },
                     "breakAfter": { "type": "array", "items": { "type": "string" }, "description": "MD-Blocks IDs after which a page break is forced." },
                     "sectionPages": { "type": "boolean", "description": "Start every MD-Blocks section on a new page. Overrides frontmatter print.sectionPages." },
-                    "preview": { "type": "boolean", "description": "Rasterize PDF pages and attach previews. Default true." },
-                    "pages": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "1-based page numbers to attach inline. All pages are still written to pages/ when preview is enabled; defaults to the first 8." },
-                    "width": { "type": "integer", "minimum": 320, "maximum": 3000, "description": "Preview raster width in pixels; default 1240." }
+                    "preview": { "type": "boolean", "description": "Also write every page of the PDF as a PNG under pages/ (at most agents.print.maxPages pages). Default false." },
+                    "pages": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "1-based page numbers to rasterize and attach inline, for a visual check of specific pages. Default: none." },
+                    "width": { "type": "integer", "minimum": 320, "maximum": 3000, "description": "Raster width in pixels for the pages named in pages or written by preview; default 1240." }
                 }
             }
         },
