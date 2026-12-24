@@ -1139,13 +1139,16 @@ client reconnect.
       a cursor. No session state, chat state, transcript or events. An empty
       pending array means nothing is waiting.
 
-  agents.send — { host?, session*, chat?, text*, mode? }
+  agents.send — { host?, session*, chat?, text*, mode?, model? }
       Explicitly instruct an existing full-interactivity chat. Nonblocking:
       returns a pending handle and watch cursor, not the finished response.
       mode auto (default) steers an active turn or queues when idle; steer
-      requires an active turn; queue creates a follow-up. States: started,
-      pending, rejected, or unconfirmed. Never auto-retries or approves tools.
-      Follow with agents.watch({session, chat, since: returned cursor}).
+      requires an active turn; queue creates a follow-up. Optional model pins
+      the started turn's Message.model (exact advertised id or the explicit
+      llm-gateway/<id> mapping), refused when unadvertised or when the message
+      would steer a running turn; model.verified reports what the host carried.
+      States: started, pending, rejected, or unconfirmed. Never auto-retries or
+      approves tools. Follow with agents.watch({session, chat, since: cursor}).
 
   agents.cancel — { host?, session*, chat?, turnId?, pendingId? }
       Cancel the active/specified turn, or remove a pending message by id.
@@ -1164,11 +1167,16 @@ client reconnect.
   agents.create — { host?, workspace*, provider*, model?, mode?, approval? }
       Provision a FRESH empty session/default chat on the existing editor host.
       workspace is one absolute path; provider must be advertised by that host.
-      Optional model/mode/approval (manual|assisted|allowAll) are accepted only
-      through the host's resolveSessionConfig schema. Returns confirmed real
-      handles, or unconfirmed/rejected without ever retrying creation. VS Code's
-      client-side chat.defaultConfiguration.approvals and workspace trust are
-      not observable to this client; reported metadata is host-observed only.
+      Optional mode/approval (manual|assisted|allowAll) are accepted only through
+      the host's resolveSessionConfig schema. A requested model is strict: it
+      needs a writable model/modelId schema property and must be echoed exactly
+      in SessionState.config.values, else the call is refused before creation or
+      returns unconfirmed with model.verified:false. Live VS Code 1.148 exposes
+      only vscode.modelConfiguration (readOnly runtime report), so model is
+      refused there and must be passed to agents.send instead. Returns confirmed
+      real handles, or unconfirmed/rejected without ever retrying creation. VS
+      Code's client-side chat.defaultConfiguration.approvals and workspace trust
+      are not observable to this client; reported metadata is host-observed only.
 
 BOARD: /agents is the live multi-session board with observation, instruction,
 steering, cancellation, and approval controls. /agents/events is its SSE stream.

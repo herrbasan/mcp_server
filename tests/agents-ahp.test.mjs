@@ -425,6 +425,10 @@ class FakeHost {
 
   #apply(channel, action) {
     if (!action || typeof action.type !== 'string') return;
+    if (action.type === 'chat/pendingMessageSet' && this.#state.stripMessageModel) {
+      // Models a host that drops the message's model selection.
+      action.message = { text: action.message.text, origin: action.message.origin };
+    }
 
     if (action.type === 'chat/pendingMessageSet') {
       const list = this.#queueOf(channel);
@@ -511,7 +515,7 @@ class FakeHost {
       return {
         resource: ROOT,
         state: {
-          agents: [{ provider: 'copilotcli' }, { provider: 'claude' }],
+          agents: this.#state.providers || [{ provider: 'copilotcli' }, { provider: 'claude' }],
           activeSessions: 2,
         },
         fromSeq,
@@ -2005,4 +2009,115 @@ test('handlers: compact watch and agents.pending keep pending toolCallId and opt
 
   const after = JSON.parse((await agent.agents_pending({ session: SESSION })).content[0].text);
   assert.deepEqual(after.pending, [], 'nothing is pending after the decision');
+});
+
+// ---------- model selection on send (issue #105) ----------
+// Message.model (ModelSelection{id}) is the supported per-turn selection; the
+// host root advertises the catalogue per provider.
+
+const MODEL_PROVIDERS = [
+  {
+    provider: 'copilotcli',
+    models: [
+      { id: 'llm-gateway/deepseek-flash-chat' },
+      { id: 'claude-sonnet-5.5' },
+      { id: 'deepseek/deepseek-flash' },
+    ],
+  },
+];
+
+test('control: send with model maps a gateway id explicitly and verifies the started turn carries it', async () => {
+  await withFakeHost('tcp', async (fake, transport) => {
+    const host = liveHost(transport);
+
+    const mapped = await host.send({ session: SESSION, text: 'model please', model: 'deepseek-flash-chat' });
+    assert.equal(mapped.state, 'started');
+    assert.deepEqual(fake.state.dispatches[0].action.message.model, { id: 'llm-gateway/deepseek-flash-chat' });
+    assert.deepEqual(mapped.model, {
+      requested: 'deepseek-flash-chat',
+      id: 'llm-gateway/deepseek-flash-chat',
+      mapped: true,
+      reported: 'llm-gateway/deepseek-flash-chat',
+      source: 'turn-message',
+      verified: true,
+    });
+    assert.equal(mapped.note, undefined);
+
+    fake.state.activeTurnOverride = null;
+    const exact = await host.send({ session: SESSION, text: 'exact id', model: 'claude-sonnet-5.5' });
+    assert.equal(exact.state, 'started');
+    assert.deepEqual(fake.state.dispatches[1].action.message.model, { id: 'claude-sonnet-5.5' });
+    assert.equal(exact.model.mapped, false);
+    assert.equal(exact.model.verified, true);
+    await host.dispose();
+  }, { activeTurnOverride: null, autoConsumeQueued: true, providers: MODEL_PROVIDERS });
+});
+
+test('control: send with model refuses an unadvertised id before any dispatch', async () => {
+  await withFakeHost('tcp', async (fake, transport) => {
+    const host = liveHost(transport);
+    await assert.rejects(
+      () => host.send({ session: SESSION, text: 'x', model: 'deepseek-flash' }),
+      /model "deepseek-flash" is not advertised by this provider \(3 models advertised\); pass the exact advertised ModelSelection id; similar advertised ids: "deepseek\/deepseek-flash"/,
+    );
+    assert.equal(fake.state.dispatches.length, 0, 'an unadvertised model never reaches the socket');
+
+    fake.state.providers = [{ provider: 'copilotcli' }];
+    await assert.rejects(
+      () => host.send({ session: SESSION, text: 'x', model: 'claude-sonnet-5.5' }),
+      /advertises no model catalogue at the host root/,
+    );
+    assert.equal(fake.state.dispatches.length, 0);
+    await host.dispose();
+  }, { activeTurnOverride: null, providers: MODEL_PROVIDERS });
+});
+
+test('control: a model on a steering message is refused; queue is accepted and verified on the queued message', async () => {
+  await withFakeHost('tcp', async (fake, transport) => {
+    const host = liveHost(transport);
+
+    await assert.rejects(
+      () => host.send({ session: SESSION, text: 'switch model mid-turn', model: 'claude-sonnet-5.5' }),
+      /cannot apply to a steering message: .*active turn .*already running; pass mode "queue"/,
+    );
+    await assert.rejects(
+      () => host.send({ session: SESSION, text: 'steer', mode: 'steer', model: 'claude-sonnet-5.5' }),
+      /cannot apply to a steering message/,
+    );
+    assert.equal(fake.state.dispatches.length, 0);
+
+    const queued = await host.send({ session: SESSION, text: 'next turn', mode: 'queue', model: 'claude-sonnet-5.5' });
+    assert.equal(queued.state, 'pending');
+    assert.deepEqual(fake.state.dispatches[0].action.message.model, { id: 'claude-sonnet-5.5' });
+    assert.equal(queued.model.verified, true);
+    assert.equal(queued.model.source, 'queued-message');
+    assert.equal(queued.model.mapped, false);
+    await host.dispose();
+  }, { providers: MODEL_PROVIDERS });
+});
+
+test('control: send with model reports verified:false loudly when the host drops the selection', async () => {
+  await withFakeHost('tcp', async (fake, transport) => {
+    const host = liveHost(transport);
+
+    const queued = await host.send({ session: SESSION, text: 'x', mode: 'queue', model: 'claude-sonnet-5.5' });
+    assert.equal(queued.state, 'pending');
+    assert.equal(queued.model.verified, false);
+    assert.equal(queued.model.reported, null);
+    assert.equal(queued.model.source, 'queued-message');
+    assert.match(queued.note, /does not carry model "claude-sonnet-5\.5".*NOT verified/);
+    await host.dispose();
+  }, { stripMessageModel: true, providers: MODEL_PROVIDERS });
+
+  await withFakeHost('tcp', async (fake, transport) => {
+    const host = liveHost(transport);
+
+    const started = await host.send({ session: SESSION, text: 'x', model: 'claude-sonnet-5.5' });
+    assert.equal(started.state, 'started');
+    assert.equal(started.model.verified, false);
+    assert.equal(started.model.reported, null);
+    assert.equal(started.model.source, 'turn-message');
+    assert.match(started.note, /reports no model selection; the model is NOT verified/);
+    await host.dispose();
+  }, { activeTurnOverride: null, autoConsumeQueued: true, stripMessageModel: true, providers: MODEL_PROVIDERS });
 });

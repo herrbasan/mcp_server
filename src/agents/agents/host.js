@@ -174,6 +174,12 @@ const APPROVAL_KEYS = Object.freeze([
 
 const MODEL_KEYS = Object.freeze(['model', 'modelId']);
 const MODE_KEYS = Object.freeze(['mode']);
+// Observed live on VS Code 1.148 / AHP 1.2.0 (issue #105): the resolveSessionConfig
+// schema carries model configuration only under this key, as
+// `{ type: 'object', title: 'Runtime Model Configuration', readOnly: true }` —
+// a per-chat runtime REPORT, never a selectable input. AHP selects a model per
+// message (Message.model = ModelSelection{id}), so createSession cannot pin one.
+const MODEL_REPORT_KEY = 'vscode.modelConfiguration';
 
 export const PERMISSION_NOTE =
   'An approval preference can only be requested through the host configuration schema. VS Code applies ' +
@@ -194,6 +200,9 @@ function pickFromSchema(properties, keys, preference, label) {
   for (const key of keys) {
     const property = properties[key];
     if (!property) continue;
+    // A readOnly property is a host report, not an input: writing into it would
+    // be a blind write the host never advertised.
+    if (property.readOnly === true) continue;
     const offered = enumOf(property);
     if (offered) {
       if (!offered.includes(preference)) {
@@ -210,6 +219,70 @@ function pickFromSchema(properties, keys, preference, label) {
       throw new Error(`${label} must be a non-empty string`);
     }
     return { key, value: preference };
+  }
+  return null;
+}
+
+// A model preference is only ever written into a writable property the host
+// advertised. When only `vscode.modelConfiguration` exists (the live shape),
+// the refusal names it as a read-only per-chat report and points at the
+// supported path — no session is created on the host's default model (#105).
+function pickModel(properties, model) {
+  const picked = pickFromSchema(properties, MODEL_KEYS, model, 'model');
+  if (picked) return picked;
+  const seen = Object.keys(properties).join(', ') || 'none';
+  const report = Object.hasOwn(properties, MODEL_REPORT_KEY) ? properties[MODEL_REPORT_KEY] : null;
+  if (report) {
+    throw new Error(
+      `cannot set model ${JSON.stringify(model)} on a new session: the host's configuration schema has no writable ` +
+        `model property — ${MODEL_REPORT_KEY} is ${JSON.stringify(report && report.title)} with readOnly ` +
+        `${report && report.readOnly === true}, a per-chat runtime model report, not a selectable input. ` +
+        'AHP selects a model per message (Message.model): create the session without "model" and pass it to ' +
+        'agents.send, which validates it against the host\'s advertised model catalogue and verifies the turn carries it. ' +
+        `No session was created on the default model (properties: ${seen})`,
+    );
+  }
+  const readOnlyModel = MODEL_KEYS.find((key) => properties[key] && properties[key].readOnly === true);
+  if (readOnlyModel) {
+    throw new Error(
+      `cannot set model ${JSON.stringify(model)} on a new session: the host's ${readOnlyModel} property is readOnly ` +
+        `(properties: ${seen})`,
+    );
+  }
+  throw new Error(`the host's configuration schema advertises no model property (properties: ${seen})`);
+}
+
+// Message.model is the supported per-turn model selection (ModelSelection{id}).
+// The host root advertises the catalogue per provider. The gateway model ids
+// the chat app and prime directive use (`deepseek-flash-chat`) reach VS Code
+// under the BYOK namespace (`llm-gateway/deepseek-flash-chat`), so that one
+// explicit mapping is resolved and reported; anything else must be the exact
+// advertised id — never a guess and never a silent default.
+function resolveAdvertisedModel(models, requested) {
+  const ids = models.map((entry) => entry && entry.id).filter((id) => typeof id === 'string' && id);
+  if (ids.includes(requested)) return { id: requested, ids };
+  const gateway = `llm-gateway/${requested}`;
+  if (ids.includes(gateway)) return { id: gateway, ids };
+  const similar = ids.filter((id) => id.endsWith(`/${requested}`));
+  const hint = similar.length
+    ? `; similar advertised ids: ${similar.map((id) => JSON.stringify(id)).join(', ')}`
+    : '';
+  throw new Error(
+    `model ${JSON.stringify(requested)} is not advertised by this provider (${ids.length} models advertised); ` +
+      `pass the exact advertised ModelSelection id${hint}`,
+  );
+}
+
+function observedModelId(message) {
+  return message && message.model && typeof message.model.id === 'string' && message.model.id ? message.model.id : null;
+}
+
+function turnMessageModel(chatState, turnId) {
+  const active = chatState && chatState.activeTurn;
+  if (active && active.id === turnId) return observedModelId(active.message);
+  const turns = Array.isArray(chatState && chatState.turns) ? chatState.turns : [];
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    if (turns[i] && turns[i].id === turnId) return observedModelId(turns[i].message);
   }
   return null;
 }
@@ -256,12 +329,7 @@ function buildConfig({ schema, values, model, mode, approval }) {
   }
 
   if (model !== undefined) {
-    const picked = pickFromSchema(properties, MODEL_KEYS, model, 'model');
-    if (!picked) {
-      throw new Error(
-        `the host's configuration schema advertises no model property (properties: ${Object.keys(properties).join(', ') || 'none'})`,
-      );
-    }
+    const picked = pickModel(properties, model);
     config[picked.key] = picked.value;
     applied.push({ preference: 'model', key: picked.key, value: picked.value });
   }
@@ -1098,7 +1166,7 @@ export class Host {
     return { session, chat: wanted, sessionState, sessionEntry, chatState, chatEntry };
   }
 
-  async send({ session, chat, text, mode, onTarget } = {}) {
+  async send({ session, chat, text, mode, model, onTarget } = {}) {
     if (typeof text !== 'string' || text.trim().length === 0) throw new Error('text must be a non-empty string');
     const bytes = Buffer.byteLength(text, 'utf8');
     if (bytes > this.#config.maxSendTextBytes) {
@@ -1107,6 +1175,9 @@ export class Host {
     const requested = mode === undefined || mode === null ? 'auto' : mode;
     if (!['auto', 'steer', 'queue'].includes(requested)) {
       throw new Error(`mode must be auto, steer or queue (got ${JSON.stringify(mode)})`);
+    }
+    if (model !== undefined && (typeof model !== 'string' || !model.trim())) {
+      throw new Error('model must be a non-empty string when present');
     }
 
     const target = await this.#resolveSessionChat({ session, chat, forControl: true });
@@ -1131,18 +1202,66 @@ export class Host {
       kind = activeTurnId ? 'steering' : 'queued';
     }
 
+    // A model is only ever carried by a message that starts a turn. A steering
+    // message is injected into a turn already running on another model, so the
+    // preference would be silently dropped — refused before anything is sent.
+    let resolvedModel = null;
+    if (model !== undefined) {
+      if (kind === 'steering') {
+        throw new Error(
+          `model ${JSON.stringify(model)} cannot apply to a steering message: chat ${target.chat} has active turn ` +
+            `${activeTurnId} already running; pass mode "queue" so the follow-up turn starts on the requested model`,
+        );
+      }
+      const root = (await this.readChannel(ROOT)).state || {};
+      const provider = target.sessionState.provider;
+      const agent = Array.isArray(root.agents)
+        ? root.agents.find((entry) => entry && entry.provider === provider)
+        : null;
+      if (!agent) {
+        throw new Error(
+          `cannot validate model ${JSON.stringify(model)}: the host root advertises no provider ${JSON.stringify(provider)}`,
+        );
+      }
+      const models = Array.isArray(agent.models) ? agent.models : [];
+      if (!models.length) {
+        throw new Error(
+          `cannot validate model ${JSON.stringify(model)}: provider ${JSON.stringify(provider)} advertises ` +
+            'no model catalogue at the host root, so the selection cannot be verified',
+        );
+      }
+      const resolved = resolveAdvertisedModel(models, model);
+      resolvedModel = { requested: model, id: resolved.id, mapped: resolved.id !== model };
+    }
+
     const handle = `pnd-${crypto.randomUUID()}`;
     const viewScope = chatScope(target.session, target.chat);
     const channelScope = [target.session, target.chat];
     const before = this.#headSeq();
     const cursor = cursorOf(before, viewScope);
 
+    const message = {
+      text,
+      origin: { kind: 'user' },
+      ...(resolvedModel ? { model: { id: resolvedModel.id } } : {}),
+    };
+
     const result = await this.dispatch(target.chat, {
       type: 'chat/pendingMessageSet',
       kind,
       id: handle,
-      message: { text, origin: { kind: 'user' } },
+      message,
     });
+
+    const modelReport = (reported, source) =>
+      resolvedModel
+        ? {
+            ...resolvedModel,
+            reported: reported ?? null,
+            source,
+            verified: reported === resolvedModel.id,
+          }
+        : undefined;
 
     const payload = {
       host: this.#descriptor.id,
@@ -1153,18 +1272,30 @@ export class Host {
       mode: kind === 'steering' ? 'steer' : 'queue',
       clientSeq: result.clientSeq,
       cursor,
+      ...(resolvedModel ? { model: resolvedModel } : {}),
     };
 
     if (!result.echoed) {
+      const report = modelReport(null, 'none');
       return {
         ...payload,
+        ...(report ? { model: report } : {}),
         state: 'unconfirmed',
         note:
-          result.error ||
-          'the host did not echo the action in time; confirm with agents.watch before assuming anything happened',
+          (result.error ||
+            'the host did not echo the action in time; confirm with agents.watch before assuming anything happened') +
+          (report ? `; model ${JSON.stringify(report.id)} is not verified` : ''),
       };
     }
-    if (result.rejected) return { ...payload, state: 'rejected', rejectionReason: result.rejectionReason };
+    if (result.rejected) {
+      const report = modelReport(null, 'none');
+      return {
+        ...payload,
+        ...(report ? { model: report } : {}),
+        state: 'rejected',
+        rejectionReason: result.rejectionReason,
+      };
+    }
 
     // Correlation must be observed, never inferred from "the entry is gone".
     // `chat/pendingMessageRemoved` carries no origin: a user withdrawing the
@@ -1182,7 +1313,7 @@ export class Host {
           event.action.type === 'chat/turnStarted' &&
           event.action.queuedMessageId === handle,
       );
-      if (started) return { evidence: 'started', turnId: started.action.turnId };
+      if (started) return { evidence: 'started', turnId: started.action.turnId, message: started.action.message };
       const removed = events.find(
         (event) =>
           event.channel === target.chat &&
@@ -1194,9 +1325,33 @@ export class Host {
       return removed ? { evidence: 'removed' } : null;
     };
 
+    const startedResult = async (evidence) => {
+      if (!resolvedModel) return { ...payload, state: 'started', turnId: evidence.turnId };
+      let reported = observedModelId(evidence.message);
+      if (reported === null) {
+        const state = (await this.readChannel(target.chat)).state || {};
+        reported = turnMessageModel(state, evidence.turnId);
+      }
+      const report = modelReport(reported, 'turn-message');
+      return {
+        ...payload,
+        state: 'started',
+        turnId: evidence.turnId,
+        model: report,
+        ...(report.verified
+          ? {}
+          : {
+              note:
+                `model ${JSON.stringify(report.id)} was requested, but the started turn's message reports ` +
+                `${reported === null ? 'no model selection' : JSON.stringify(reported)}; the model is NOT verified — ` +
+                'inspect the turn in VS Code before relying on it',
+            }),
+      };
+    };
+
     let evidence = correlate();
     if (evidence && evidence.evidence === 'started') {
-      return { ...payload, state: 'started', turnId: evidence.turnId };
+      return await startedResult(evidence);
     }
 
     // Consumption can land while the state read below is in flight, so the
@@ -1204,15 +1359,27 @@ export class Host {
     const after = (await this.readChannel(target.chat)).state || {};
     evidence = correlate() || evidence;
     if (evidence && evidence.evidence === 'started') {
-      return { ...payload, state: 'started', turnId: evidence.turnId };
+      return await startedResult(evidence);
     }
 
-    const stillPending = Array.isArray(after.queuedMessages) && after.queuedMessages.some((entry) => entry && entry.id === handle);
-    if (stillPending) {
+    const queuedEntry = Array.isArray(after.queuedMessages)
+      ? after.queuedMessages.find((entry) => entry && entry.id === handle)
+      : null;
+    if (queuedEntry) {
+      const report = modelReport(observedModelId(queuedEntry.message), 'queued-message');
       return {
         ...payload,
+        ...(report ? { model: report } : {}),
         state: 'pending',
         ...(kind === 'steering' && activeTurnId ? { turnId: activeTurnId } : {}),
+        ...(report && !report.verified
+          ? {
+              note:
+                `the queued message does not carry model ${JSON.stringify(report.id)} (reported ` +
+                `${report.reported === null ? 'no model selection' : JSON.stringify(report.reported)}); ` +
+                'the selection is NOT verified',
+            }
+          : {}),
       };
     }
 
@@ -1220,22 +1387,29 @@ export class Host {
       // A steering message is injected into the turn that was already running,
       // so its turn is known — but whether it was consumed or withdrawn is not,
       // because both produce the same removal.
+      const report = modelReport(null, 'none');
       return {
         ...payload,
+        ...(report ? { model: report } : {}),
         state: 'unconfirmed',
         ...(kind === 'steering' && activeTurnId ? { turnId: activeTurnId } : {}),
         note:
           'the pending entry was removed without a chat/turnStarted carrying this handle. ' +
           'Consumption is unknown: a user withdrawal produces the same removal, so it may have been ' +
-          'consumed or withdrawn — check agents.watch',
+          'consumed or withdrawn — check agents.watch' +
+          (report ? `; model ${JSON.stringify(report.id)} is not verified` : ''),
       };
     }
 
+    const report = modelReport(null, 'none');
     return {
       ...payload,
+      ...(report ? { model: report } : {}),
       state: 'unconfirmed',
       ...(kind === 'steering' && activeTurnId ? { turnId: activeTurnId } : {}),
-      note: 'the pending message is not in chat state and no consumption was observed; check agents.watch',
+      note:
+        'the pending message is not in chat state and no consumption was observed; check agents.watch' +
+        (report ? `; model ${JSON.stringify(report.id)} is not verified` : ''),
     };
   }
 
@@ -1775,6 +1949,46 @@ export class Host {
         );
       }
     }
+    // A requested model is never merely noted: it must be observed on the new
+    // session exactly as requested, or the session is not confirmed on it (#105).
+    const appliedModel = built.applied.find((entry) => entry.preference === 'model') || null;
+    const reportedModel =
+      appliedModel && observedValues && typeof observedValues[appliedModel.key] === 'string' && observedValues[appliedModel.key]
+        ? observedValues[appliedModel.key]
+        : null;
+    const modelVerification = appliedModel
+      ? {
+          requested: appliedModel.value,
+          property: appliedModel.key,
+          reported: reportedModel,
+          verified: reportedModel === appliedModel.value,
+        }
+      : undefined;
+    const creationBase = {
+      ...payload,
+      evidence,
+      session: requestedSession,
+      chat: defaultChat,
+      empty: true,
+      ...(lifecycle ? { lifecycle } : {}),
+      paths: observedPaths,
+      cursor: cursorOf(this.#headSeq(), chatScope(requestedSession, defaultChat)),
+      ...(configuration ? { configuration } : {}),
+      ...(modelVerification ? { model: modelVerification } : {}),
+    };
+    if (modelVerification && !modelVerification.verified) {
+      return {
+        ...creationBase,
+        state: 'unconfirmed',
+        ready: false,
+        note:
+          `model ${JSON.stringify(modelVerification.requested)} was requested and sent as ${modelVerification.property}, ` +
+          `but SessionState.config.values reports ${reportedModel === null ? 'no model value' : JSON.stringify(reportedModel)}: ` +
+          'the model is NOT verified, so this session is not confirmed on the requested model. ' +
+          'The session exists at the returned handles — do not use it as the requested model. Nothing was retried.' +
+          (notes.length ? ` (${notes.join('; ')})` : ''),
+      };
+    }
     if (lifecycle !== 'ready') {
       notes.push(
         `lifecycle is ${JSON.stringify(lifecycle)}: the provider backing is deferred until the first turn. ` +
@@ -1786,20 +2000,12 @@ export class Host {
     }
 
     return {
-      ...payload,
+      ...creationBase,
       state: 'confirmed',
       ready: lifecycle === 'ready',
-      ...(lifecycle ? { lifecycle } : {}),
-      evidence,
-      session: requestedSession,
-      chat: defaultChat,
-      empty: true,
       // At this point the host's own provisional predicate is satisfied:
       // lifecycle creating + no active turn + no retained/queued input.
       provisional: lifecycle === 'creating',
-      paths: observedPaths,
-      cursor: cursorOf(this.#headSeq(), chatScope(requestedSession, defaultChat)),
-      ...(configuration ? { configuration } : {}),
       ...(notes.length ? { note: notes.join('; ') } : {}),
     };
   }

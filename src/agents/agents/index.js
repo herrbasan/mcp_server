@@ -237,6 +237,7 @@ export async function agents_send(args) {
       chat: options.chat,
       text: options.text,
       mode: options.mode,
+      model: options.model,
     });
     const text = JSON.stringify(payload);
     host.assertClean(text);

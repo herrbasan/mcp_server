@@ -272,6 +272,7 @@ test('create: a model preference is validated against the advertised enum', asyn
     assert.equal(created.state, 'confirmed');
     assert.deepEqual(fake.state.createParams[0].config, { model: 'beta' });
     assert.equal(created.configuration.model, 'beta');
+    assert.deepEqual(created.model, { requested: 'beta', property: 'model', reported: 'beta', verified: true });
 
     await assert.rejects(
       () => host.create({ workspace: WORKSPACE, provider: 'copilotcli', model: 'gamma' }),
@@ -288,6 +289,54 @@ test('create: a model preference the schema does not advertise is refused, not d
     await assert.rejects(
       () => host.create({ workspace: WORKSPACE, provider: 'copilotcli', model: 'anything' }),
       /advertises no model property/,
+    );
+    assert.equal(createFrames(fake), 0);
+    await host.dispose();
+  });
+});
+
+test('create: the live readOnly vscode.modelConfiguration schema refuses model before any session (#105)', async () => {
+  await withFakeHost({}, async (fake, transport) => {
+    // Exact shape observed live from VS Code 1.148 / AHP 1.2.0 resolveSessionConfig.
+    fake.state.configSchema = {
+      isolation: { type: 'string', title: 'Isolation', enum: ['folder', 'worktree'], default: 'worktree', readOnly: false, sessionMutable: false },
+      autoApprove: { type: 'string', title: 'Approvals', enum: ['default', 'assisted', 'autoApprove'], default: 'default', sessionMutable: true },
+      mode: { type: 'string', title: 'Agent Mode', enum: ['interactive', 'plan', 'autopilot'], default: 'interactive', sessionMutable: true },
+      'vscode.modelConfiguration': { type: 'object', title: 'Runtime Model Configuration', readOnly: true },
+    };
+    fake.state.configValues = { mode: 'interactive', autoApprove: 'default', isolation: 'worktree' };
+    const host = liveHost(transport);
+
+    const before = resolveFrames(fake);
+    await assert.rejects(
+      () => host.create({ workspace: WORKSPACE, provider: 'copilotcli', model: 'deepseek-flash-chat' }),
+      (error) =>
+        /vscode\.modelConfiguration/.test(error.message) &&
+        /Runtime Model Configuration/.test(error.message) &&
+        /readOnly true/.test(error.message) &&
+        /per-chat runtime model report/.test(error.message) &&
+        /agents\.send/.test(error.message) &&
+        /No session was created on the default model/.test(error.message),
+    );
+    assert.equal(resolveFrames(fake), before + 1, 'the live schema is resolved and inspected');
+    assert.equal(createFrames(fake), 0, 'no createSession frame is sent after the refusal');
+
+    // The same schema still creates fine when no model is requested.
+    const plain = await host.create({ workspace: WORKSPACE, provider: 'copilotcli', mode: 'interactive' });
+    assert.equal(plain.state, 'confirmed');
+    assert.equal(createFrames(fake), 1);
+    assert.equal('model' in fake.state.createParams[0].config, false);
+    await host.dispose();
+  });
+});
+
+test('create: a readOnly model property is never written, and a writable one must verify (#105)', async () => {
+  await withFakeHost({}, async (fake, transport) => {
+    fake.state.configSchema = { model: { type: 'string', readOnly: true } };
+    const host = liveHost(transport);
+    await assert.rejects(
+      () => host.create({ workspace: WORKSPACE, provider: 'copilotcli', model: 'alpha' }),
+      /model property is readOnly/,
     );
     assert.equal(createFrames(fake), 0);
     await host.dispose();
@@ -377,17 +426,19 @@ test('create: a refused schema read only blocks creation when a preference is re
   });
 });
 
-test('create: a requested preference the host does not echo is noted, never claimed', async () => {
+test('create: a requested model the host does not echo back stays unconfirmed, never claimed', async () => {
   await withFakeHost({}, async (fake, transport) => {
     fake.state.configSchema = { model: { type: 'string', enum: ['alpha'] } };
     fake.state.echoCreateConfig = false;
     const host = liveHost(transport);
 
     const created = await host.create({ workspace: WORKSPACE, provider: 'copilotcli', model: 'alpha' });
-    assert.equal(created.state, 'confirmed');
+    assert.equal(created.state, 'unconfirmed', 'a model that is not observed is never confirmed');
     assert.deepEqual(fake.state.createParams[0].config, { model: 'alpha' });
     assert.equal(created.configuration, undefined);
+    assert.deepEqual(created.model, { requested: 'alpha', property: 'model', reported: null, verified: false });
     assert.match(created.note, /requested model is not reported in SessionState\.config\.values/);
+    assert.match(created.note, /the model is NOT verified/);
     await host.dispose();
   });
 });
@@ -539,7 +590,7 @@ test('create: a chat whose history sits behind a turns cursor is not empty eithe
   });
 });
 
-test('create: a preference the host resolves differently is reported as a mismatch', async () => {
+test('create: a model the host resolves differently is reported as a mismatch and not confirmed', async () => {
   await withFakeHost({}, async (fake, transport) => {
     fake.state.configSchema = { model: { type: 'string', enum: ['alpha', 'beta'] } };
     fake.state.echoCreateConfig = false;
@@ -547,10 +598,13 @@ test('create: a preference the host resolves differently is reported as a mismat
     const host = liveHost(transport);
 
     const created = await host.create({ workspace: WORKSPACE, provider: 'copilotcli', model: 'alpha' });
-    assert.equal(created.state, 'confirmed');
+    assert.equal(created.state, 'unconfirmed', 'a different model is never reported as the requested one');
     assert.deepEqual(fake.state.createParams[0].config, { model: 'alpha' });
     assert.equal(created.configuration.model, 'beta');
+    assert.deepEqual(created.model, { requested: 'alpha', property: 'model', reported: 'beta', verified: false });
     assert.match(created.note, /requested model "alpha" but the host reports model "beta"/);
+    assert.match(created.note, /the model is NOT verified/);
+    assert.equal(createFrames(fake), 1, 'only the one createSession was sent');
     await host.dispose();
   });
 });

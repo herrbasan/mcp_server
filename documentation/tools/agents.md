@@ -198,11 +198,28 @@ nothing is waiting right now.
 
 ### `agents.send`
 
-Arguments: `{session*, chat?, text*, mode?, host?}`. `text` is nonempty and
-capped at 32 KiB. The target must belong to the session, be ready, and have
+Arguments: `{session*, chat?, text*, mode?, model?, host?}`. `text` is nonempty
+and capped at 32 KiB. The target must belong to the session, be ready, and have
 full interactivity. `mode:auto` (default) dispatches a **steering** pending
 message when a turn is active and a **queued** message when idle. `steer`
 refuses an idle chat; `queue` deliberately queues a follow-up.
+
+`model?` pins the model for the turn this message starts through AHP's
+supported per-message selection: `Message.model = {id}` on the dispatched
+`chat/pendingMessageSet` message. The id is validated before dispatch against
+the host root's advertised catalogue for the session's provider: an exact
+`ModelSelection.id`, or the one explicit gateway mapping
+`llm-gateway/<id>` (so `deepseek-flash-chat` resolves to
+`llm-gateway/deepseek-flash-chat` on the live 1.148 host and is reported as
+`model:{requested, id, mapped:true}`). An id not advertised by the provider, or
+a provider advertising no model catalogue, is refused with no dispatch. A
+steering message cannot change the model of a turn already running, so `model`
+with an active turn is refused unless `mode:"queue"`. After dispatch the result
+carries `model:{requested, id, mapped, reported, source, verified}` —
+`source:'turn-message'` when the started turn's message records the selection,
+`source:'queued-message'` while it sits in `queuedMessages`,
+`source:'none'` when nothing could be observed; `verified:false` always comes
+with a note, never a silent default.
 
 The tool dispatches `chat/pendingMessageSet` with a generated pending id and a
 user-origin message, waits only for the host echo plus one state read, and
@@ -299,8 +316,21 @@ an existing editor-owned host. Arguments:
   paths are refused; no host file is read to guess or normalize intent.
 - `provider*`: one provider advertised in that host's root `agents[]`.
 - `host?`: required when several endpoints are registered.
-- `model?`, `mode?`: accepted only when the host's `resolveSessionConfig` schema
-  advertises a compatible property; offered enum values are validated.
+- `model?`: **strict**. Mapped only onto a writable (`readOnly !== true`)
+  `model`/`modelId` property of the `resolveSessionConfig` schema, with offered
+  enum values validated. The new session is `confirmed` only when
+  `SessionState.config.values` reports exactly that model; an unobserved or
+  different value returns `unconfirmed` with `model.verified:false` and a note
+  (the session exists, but is not confirmed on the requested model).
+  **Live finding (VS Code 1.148 / AHP 1.2.0, issue #105):** the schema has no
+  writable model property. Its only model key is `vscode.modelConfiguration`
+  = `{type:'object', title:'Runtime Model Configuration', readOnly:true}` — a
+  per-chat runtime report, not an input. `agents.create({model})` is therefore
+  refused **before** any `createSession` frame (never a session on the host
+  default model) and the refusal names `vscode.modelConfiguration` and points
+  to `agents.send({model})`, which carries `Message.model` per message.
+- `mode?`: accepted only when the host's `resolveSessionConfig` schema
+  advertises a writable `mode` property; offered enum values are validated.
 - `approval?`: `manual|assisted|allowAll`, mapped only through an advertised
   permission property. `autoApprove` uses `default|assisted|autoApprove`;
   `approvalMode` uses `manual|assisted|allow-all`. Unsupported preferences are
@@ -375,7 +405,7 @@ npm run test:agents
 npm --prefix D:\SRV\LLM-Gateway-Chat run test:agent-tasks
 ```
 
-The 136-test mcp_server suite plus 28 browser checks cover Phase 1/2 behavior,
+The 142-test mcp_server suite plus 28 browser checks cover Phase 1/2 behavior,
 approvals, task projection, bounded turn recovery, conservative interruption
 outcomes, multi-session/chat isolation, SSE/backpressure, route guards, board
 controls, and fresh creation with schema/default/preference validation,
