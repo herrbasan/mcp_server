@@ -107,20 +107,33 @@ a complete scan.
 | `since?` | Opaque cursor bound to the resolved session+chat. Omit for a fresh snapshot with no event drain. |
 | `turnId?` | Observe one delegated turn; bounded older-turn recovery is attempted when it has aged out of the retained tail. |
 | `pendingId?` | Observe one pending handle returned as `handle` by `agents.send`. Mutually exclusive with `turnId`. |
+| `full?` | Opt in to the full pre-#102 payload: session/chat projections with their transcript tail, the scoped raw `events` array, and `truncated`. Default `false` (compact). |
+
+**Compact by default (#102).** A watch call returns `mode:"compact"`, the
+session and chat phase/lifecycle/activity, active-turn identity (`id`,
+`startedAt`, and a `parts` count — never `partKinds`), queued message entries,
+the delegated `task` projection, `cursor`, `truncated`, and `eventsOmitted`
+(count of events drained since `since`, without their bodies). Transcript and
+raw action envelopes never enter a compact response; long turns no longer fill a
+caller's context with event history. `full: true` restores the complete
+pre-#102 payload (`session.defaultChat`, `chatHandles`, `chat.transcript`,
+`chat.activeTurn.partKinds`, `events`). The delegated chat receiver consumes
+only `task` and `cursor`, which compact preserves.
 
 A session watch re-reads the session and selected chat on every call, so
-repeated calls do not reuse stale turn state. The session projection includes
-bounded `chatHandles`; the chat projection includes lifecycle/interactivity,
-active-turn timing and `responseParts` kind/count information, queued message
-ids/kinds/text, materialized turn states, and background work. Tool-call
-arguments and output are not separately reconstructed from the summary.
+repeated calls do not reuse stale turn state. In full mode the session projection
+includes bounded `chatHandles`; the chat projection includes
+lifecycle/interactivity, active-turn timing and `responseParts` kind/count
+information, queued message ids/kinds/text, materialized turn states, and
+background work. Tool-call arguments and output are not separately reconstructed
+from the summary.
 
-The response includes a fresh `cursor`, scoped raw AHP `events` (including
-`origin` and `rejectionReason` when present), and `truncated`. Chat drains
-contain only that session and selected chat; host drains contain only root
-actions. Implicit and explicit selection of the same default chat produce the
-same scope. A cursor cannot be reused against another session, sibling chat, or
-root scope. Cursors and the 500-event ring are RAM-only and do not survive a
+The response includes a fresh `cursor`; in full mode, scoped raw AHP `events`
+(including `origin` and `rejectionReason` when present) and `truncated`. Chat
+drains contain only that session and selected chat; host drains contain only
+root actions. Implicit and explicit selection of the same default chat produce
+the same scope. A cursor cannot be reused against another session, sibling chat,
+or root scope. Cursors and the 500-event ring are RAM-only and do not survive a
 workshop restart; omit `since` to re-base.
 
 This is live state, not finished-turn history (`fetchTurns` is not implemented).
@@ -161,6 +174,27 @@ a truncated history, or an absent pending handle is also `unknown`, never a
 synthesized terminal. Pending handles have no `turnId` until live
 `chat/turnStarted.queuedMessageId` proves the mapping; `activeTurnId` is advisory
 only and is never a substitute.
+
+### `agents.pending`
+
+Arguments: `{session*, chat?, host?}`. Reads fresh session and chat state and
+returns **only** the pending confirmations and input requests for that chat:
+
+```json
+{
+  "host": "…", "protocolVersion": "1.2.0", "session": "ahp-session:/…",
+  "chat": "ahp-chat:/…", "activeTurnId": "turn-1", "observedAt": "…",
+  "cursor": "v3:…", "pending": [ { "kind": "approval", "toolCallId": "…", "options": [...] } ]
+}
+```
+
+This is the dedicated pending-approvals surface (#102): no session state, no
+chat state, no transcript, no events. Each approval entry carries `toolCallId`,
+`toolName`/`displayName`, `invocationMessage`, `confirmation`
+(`parameters`|`result`), `riskAssessment`, and offered `options`
+(`id`/`label`/`description`) — exactly the values `agents.approve` requires. The
+returned `cursor` continues in `agents.watch`. An empty `pending` array means
+nothing is waiting right now.
 
 ### `agents.send`
 
@@ -326,7 +360,7 @@ run only while a board client is attached.
 entry disappears, its cached host is disposed.
 
 To abandon the feature, remove `src/agents/agents/`,
-`tests/agents-ahp.test.mjs`, the `agents.agents` config block, the seven
+`tests/agents-ahp.test.mjs`, the `agents.agents` config block, the eight
 `agents.*` compact mappings and their server tool-description section, and the
 documentation entries. No runtime data migration or VS Code cleanup is needed.
 To abandon orchestration entirely, also remove the LLM-Gateway-Chat receiver
@@ -341,7 +375,7 @@ npm run test:agents
 npm --prefix D:\SRV\LLM-Gateway-Chat run test:agent-tasks
 ```
 
-The 133-test mcp_server suite plus 28 browser checks cover Phase 1/2 behavior,
+The 136-test mcp_server suite plus 28 browser checks cover Phase 1/2 behavior,
 approvals, task projection, bounded turn recovery, conservative interruption
 outcomes, multi-session/chat isolation, SSE/backpressure, route guards, board
 controls, and fresh creation with schema/default/preference validation,

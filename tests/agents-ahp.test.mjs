@@ -443,6 +443,17 @@ class FakeHost {
       return;
     }
 
+    if (action.type === 'chat/toolCallConfirmed') {
+      const call = this.#state.toolCall;
+      if (!call || call.toolCallId !== action.toolCallId) return;
+      call.status = action.approved ? 'running' : 'cancelled';
+      if (!action.approved) call.reason = action.reason || 'denied';
+      const list = this.#state.inputNeeded || [];
+      const index = list.findIndex((entry) => entry.toolCall && entry.toolCall.toolCallId === action.toolCallId);
+      if (index >= 0) list.splice(index, 1);
+      return;
+    }
+
     if (action.type === 'chat/turnCancelled') {
       // `cancelApplies: false` models the verified VS Code divergence: the host
       // echoes the cancellation and does nothing.
@@ -520,6 +531,7 @@ class FakeHost {
           defaultChat: CHAT,
           activeClients: [{ id: 'editor' }],
           changesets: [{ uriTemplate: 'ahp-changeset:/x' }],
+          ...(this.#state.inputNeeded ? { inputNeeded: this.#state.inputNeeded } : {}),
         },
         fromSeq,
       };
@@ -1711,16 +1723,37 @@ test('handlers: discovery, health, catalogue filtering, watch drain and shutdown
   assert.match(overLimit.content[0].text, /between 1 and 100/);
 
   const watched = await agent.agents_watch({ session: SESSION });
-  const watchPayload = JSON.parse(watched.content[0].text);
-  assert.equal(watchPayload.session.defaultChat, CHAT);
-  assert.equal(watchPayload.chat.activeTurn.id, 'turn-1');
+  const compact = JSON.parse(watched.content[0].text);
+  assert.equal(compact.mode, 'compact', 'watch is compact unless full:true is passed');
+  assert.equal(compact.session.session, SESSION);
+  assert.equal(compact.chat.chat, CHAT);
+  assert.equal(compact.chat.activeTurn.id, 'turn-1');
+  assert.ok(!('events' in compact), 'compact watch carries no event tail');
+  assert.ok(!('transcript' in compact.chat), 'compact watch carries no transcript');
   assert.ok(!watched.content[0].text.includes(TOKEN));
 
-  const host = { id: JSON.parse(watched.content[0].text).host };
+  const full = JSON.parse((await agent.agents_watch({ session: SESSION, full: true })).content[0].text);
+  assert.equal(full.session.defaultChat, CHAT);
+  assert.equal(full.chat.activeTurn.id, 'turn-1');
+  assert.ok(Array.isArray(full.events), 'full mode restores the pre-#102 payload');
+  assert.ok(Array.isArray(full.chat.transcript));
+
+  const hostWatch = JSON.parse((await agent.agents_watch({})).content[0].text);
+  assert.equal(hostWatch.mode, 'compact');
+  assert.equal(hostWatch.activeSessions, 2);
+  assert.ok(!('events' in hostWatch), 'host-level watch is compact too');
+  assert.equal(hostWatch.eventsOmitted, 0);
+
+  const wrongFull = await agent.agents_watch({ session: SESSION, full: 'yes' });
+  assert.equal(wrongFull.isError, true);
+  assert.match(wrongFull.content[0].text, /full must be a boolean/);
+
+  const host = { id: compact.host };
   fake.emit(CHAT, { type: 'chat/delta', content: 'live' });
   await new Promise((resolve) => setTimeout(resolve, 60));
   const drained = JSON.parse(
-    (await agent.agents_watch({ session: SESSION, host: host.id, since: watchPayload.cursor })).content[0].text,
+    (await agent.agents_watch({ session: SESSION, host: host.id, since: compact.cursor, full: true }))
+      .content[0].text,
   );
   assert.equal(drained.events.length, 1);
   assert.equal(drained.events[0].action.content, 'live');
@@ -1803,4 +1836,173 @@ test('handlers: agents_send and agents_cancel drive the host and refuse bad inpu
   assert.equal(cancelled.isError, false);
   assert.equal(JSON.parse(cancelled.content[0].text).state, 'confirmed');
   assert.ok(!cancelled.content[0].text.includes(TOKEN));
+});
+
+test('handlers: compact watch stays small under a large transcript and event history (#102)', async (t) => {
+  const fixtureRoot = path.join(import.meta.dirname, '..', 'src', 'agents', 'agents', '.tmp-test-fixtures-compact');
+  const entriesDir = path.join(fixtureRoot, 'entries');
+  fs.mkdirSync(entriesDir, { recursive: true });
+
+  const parts = Array.from({ length: 8 }, (_, index) => ({
+    kind: 'markdown',
+    content: { markdown: `TRANSCRIPT-FLOOD part ${index} ` + 'x'.repeat(2000) },
+  }));
+  const fake = new FakeHost({ chatParts: parts });
+  const transport = await fake.listen('tcp');
+  const entry = {
+    schemaVersion: 2,
+    type: 'editor',
+    pid: process.pid,
+    instanceId: 'compact-fixture',
+    protocolVersion: '1.2.0',
+    connectionToken: TOKEN,
+    endpoint: { type: 'tcp', host: transport.host, port: transport.port },
+  };
+  fs.writeFileSync(path.join(entriesDir, `${identityOf(entry)}.json`), JSON.stringify(entry));
+
+  t.after(async () => {
+    await agent.shutdown();
+    await fake.close();
+    fs.rmSync(fixtureRoot, { recursive: true, force: true });
+  });
+
+  await agent.init({ config: { agents: { agents: { registryRoots: [entriesDir] } } } });
+
+  const compactWatch = await agent.agents_watch({ session: SESSION });
+  assert.equal(compactWatch.isError, false);
+  const compact = JSON.parse(compactWatch.content[0].text);
+  assert.equal(compact.mode, 'compact');
+  assert.ok(!compactWatch.content[0].text.includes('TRANSCRIPT-FLOOD'), 'transcript never enters compact');
+  assert.ok(!compactWatch.content[0].text.includes('xxxxxxxxxx'));
+  assert.ok(!('events' in compact));
+  assert.deepEqual(compact.chat.activeTurn, {
+    id: 'turn-1',
+    startedAt: '2026-11-28T10:00:00.000Z',
+    parts: 8,
+  });
+  assert.ok(!('partKinds' in compact.chat.activeTurn), 'part kinds grow with the turn and stay out');
+
+  const fullWatch = await agent.agents_watch({ session: SESSION, full: true });
+  const full = JSON.parse(fullWatch.content[0].text);
+  assert.equal(full.chat.transcript.length, 8);
+  assert.ok(fullWatch.content[0].text.includes('TRANSCRIPT-FLOOD'), 'full mode still returns the transcript');
+  assert.equal(full.chat.activeTurn.partKinds.length, 8);
+
+  for (let index = 0; index < 300; index += 1) {
+    fake.emit(CHAT, { type: 'chat/delta', content: `EVENT-FLOOD ${index}` });
+  }
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  const compactAfter = await agent.agents_watch({ session: SESSION, since: compact.cursor });
+  assert.equal(compactAfter.isError, false);
+  const compactDrain = JSON.parse(compactAfter.content[0].text);
+  assert.equal(compactDrain.eventsOmitted, 300, 'the count is reported without the envelopes');
+  assert.ok(!('events' in compactDrain));
+  assert.ok(!compactAfter.content[0].text.includes('EVENT-FLOOD'), 'events never enter compact');
+  assert.ok(compactAfter.content[0].text.length < 4000, `compact response is ${compactAfter.content[0].text.length} chars`);
+  assert.notEqual(compactDrain.cursor, compact.cursor);
+
+  const fullAfter = await agent.agents_watch({ session: SESSION, since: compact.cursor, full: true });
+  const fullDrain = JSON.parse(fullAfter.content[0].text);
+  assert.equal(fullDrain.events.length, 300, 'full mode still drains the event tail');
+  assert.ok(fullAfter.content[0].text.includes('EVENT-FLOOD 299'));
+  assert.ok(fullAfter.content[0].text.length > compactAfter.content[0].text.length * 10);
+});
+
+test('handlers: compact watch and agents.pending keep pending toolCallId and options usable (#102)', async (t) => {
+  const fixtureRoot = path.join(import.meta.dirname, '..', 'src', 'agents', 'agents', '.tmp-test-fixtures-pending');
+  const entriesDir = path.join(fixtureRoot, 'entries');
+  fs.mkdirSync(entriesDir, { recursive: true });
+
+  const toolCall = {
+    toolCallId: 'tc-pending',
+    toolName: 'runInTerminal',
+    displayName: 'Terminal',
+    invocationMessage: 'npm run build',
+    status: 'pending-confirmation',
+    options: [
+      { id: 'run-once', label: 'Run once' },
+      { id: 'run-always', label: { markdown: 'Always allow' } },
+    ],
+  };
+  const fake = new FakeHost({
+    toolCall,
+    chatParts: [{ kind: 'toolCall', toolCall }],
+    inputNeeded: [{ id: 'in-tc-pending', chat: CHAT, kind: 'toolConfirmation', turnId: 'turn-1', toolCall }],
+  });
+  const transport = await fake.listen('tcp');
+  const entry = {
+    schemaVersion: 2,
+    type: 'editor',
+    pid: process.pid,
+    instanceId: 'pending-fixture',
+    protocolVersion: '1.2.0',
+    connectionToken: TOKEN,
+    endpoint: { type: 'tcp', host: transport.host, port: transport.port },
+  };
+  fs.writeFileSync(path.join(entriesDir, `${identityOf(entry)}.json`), JSON.stringify(entry));
+
+  t.after(async () => {
+    await agent.shutdown();
+    await fake.close();
+    fs.rmSync(fixtureRoot, { recursive: true, force: true });
+  });
+
+  await agent.init({
+    config: { agents: { agents: { registryRoots: [entriesDir], approveVerifyDelayMs: 10 } } },
+  });
+
+  const watched = await agent.agents_watch({ session: SESSION });
+  assert.equal(watched.isError, false);
+  const compact = JSON.parse(watched.content[0].text);
+  assert.equal(compact.mode, 'compact');
+  assert.ok(!('transcript' in compact.chat));
+  const approval = compact.task.pending.find((entry) => entry.kind === 'approval');
+  assert.ok(approval, 'the pending approval is in the compact task projection');
+  assert.equal(approval.toolCallId, 'tc-pending');
+  assert.equal(approval.turnId, 'turn-1');
+  assert.equal(approval.confirmation, 'parameters');
+  assert.deepEqual(approval.options, [
+    { id: 'run-once', label: 'Run once' },
+    { id: 'run-always', label: 'Always allow' },
+  ]);
+
+  const pendingResult = await agent.agents_pending({ session: SESSION });
+  assert.equal(pendingResult.isError, false);
+  const pending = JSON.parse(pendingResult.content[0].text);
+  assert.deepEqual(Object.keys(pending).sort(), [
+    'activeTurnId',
+    'chat',
+    'cursor',
+    'host',
+    'observedAt',
+    'pending',
+    'protocolVersion',
+    'session',
+  ]);
+  assert.equal(typeof pending.session, 'string');
+  assert.equal(pending.session, SESSION);
+  assert.equal(pending.chat, CHAT);
+  assert.equal(pending.activeTurnId, 'turn-1');
+  assert.equal(pending.pending.length, 1, 'session aggregate and chat part dedupe to one approval');
+  assert.ok(!pendingResult.content[0].text.includes('transcript'));
+  assert.ok(!pendingResult.content[0].text.includes('"events"'));
+  assert.equal(pending.pending[0].toolCallId, 'tc-pending');
+  assert.deepEqual(
+    pending.pending[0].options.map((option) => option.id),
+    ['run-once', 'run-always'],
+  );
+
+  const approved = await agent.agents_approve({
+    session: SESSION,
+    toolCallId: pending.pending[0].toolCallId,
+    decision: 'approve',
+    selectedOptionId: pending.pending[0].options[0].id,
+  });
+  assert.equal(approved.isError, false);
+  assert.equal(JSON.parse(approved.content[0].text).state, 'confirmed');
+  assert.equal(fake.state.dispatches.at(-1).action.selectedOptionId, 'run-once');
+
+  const after = JSON.parse((await agent.agents_pending({ session: SESSION })).content[0].text);
+  assert.deepEqual(after.pending, [], 'nothing is pending after the decision');
 });

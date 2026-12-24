@@ -22,7 +22,7 @@ import { openSocket } from './ws.js';
 import { RpcClient, CONTROL_ACTIONS, CONTROL_REFUSAL, assertDispatchable } from './rpc.js';
 import { resolveToken } from './registry.js';
 import { redact, assertNoSecret } from './redact.js';
-import { projectSessionState, projectChatState, mergePending, findToolCall, findTurn, projectTask, nativePath } from './project.js';
+import { projectSessionState, projectChatState, mergePending, findToolCall, findTurn, projectTask, nativePath, projectWatchCompact, pendingFromChat } from './project.js';
 
 const ROOT = 'ahp-root://';
 const SESSION_PREFIX = 'ahp-session:/';
@@ -841,7 +841,10 @@ export class Host {
     }
   }
 
-  async watch({ session, chat, since, turnId, pendingId, onTarget }) {
+  async watch({ session, chat, since, turnId, pendingId, onTarget, view = 'full' }) {
+    if (view !== 'full' && view !== 'compact') {
+      throw new Error(`view must be "full" or "compact" (got ${JSON.stringify(view)})`);
+    }
     const cursor = parseCursor(since);
     if (turnId !== undefined && (typeof turnId !== 'string' || !turnId)) {
       throw new Error('turnId must be a non-empty string when present');
@@ -873,7 +876,7 @@ export class Host {
       payload.cursor = drain.cursor;
       payload.events = drain.events;
       payload.truncated = drain.truncated;
-      return payload;
+      return view === 'compact' ? projectWatchCompact(payload) : payload;
     }
 
     // Observation only: a read-only worker chat is still observable, so the
@@ -955,7 +958,31 @@ export class Host {
     payload.cursor = drain.cursor;
     payload.events = drain.events;
     payload.truncated = drain.truncated;
-    return payload;
+    return view === 'compact' ? projectWatchCompact(payload) : payload;
+  }
+
+  // Pending confirmations and chat input for one chat — and nothing else: no
+  // session state, no chat state, no transcript, no event drain. The cheap
+  // surface a caller polls between approvals (#102).
+  async pending({ session, chat, onTarget }) {
+    const target = await this.#resolveSessionChat({ session, chat, forControl: false });
+    if (!target.chat) {
+      throw new Error(`session ${target.session} has no chat to read pending confirmations from`);
+    }
+    if (typeof onTarget === 'function') {
+      onTarget({ host: this.#descriptor.id, session: target.session, chat: target.chat });
+    }
+    const activeTurn = target.chatState && target.chatState.activeTurn;
+    return {
+      host: this.#descriptor.id,
+      protocolVersion: this.#protocolVersion || undefined,
+      session: target.session,
+      chat: target.chat,
+      ...(activeTurn && typeof activeTurn.id === 'string' ? { activeTurnId: activeTurn.id } : {}),
+      observedAt: new Date().toISOString(),
+      cursor: this.#cursorFor(chatScope(target.session, target.chat)),
+      pending: mergePending(pendingFromChat(target.chatState), target.sessionState, target.chat),
+    };
   }
 
   // ---------- control: instruct and steer an existing chat ----------

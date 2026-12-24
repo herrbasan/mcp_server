@@ -163,18 +163,24 @@ export async function agents_watch(args) {
   let host = null;
   try {
     const options = args || {};
+    if (options.full !== undefined && typeof options.full !== 'boolean') {
+      throw new Error(`full must be a boolean when present (got ${JSON.stringify(options.full)})`);
+    }
     const { descriptors } = discover();
     if (descriptors.length === 0) throw new Error('no local agent host is registered');
 
     const descriptor = selectHosts(descriptors, options.host)[0];
     host = hostFor(descriptor);
 
+    // Compact by default (#102): status, active turn, task verdict and pending
+    // approvals only. The transcript and raw event tail are opt-in via full:true.
     const payload = await host.watch({
       session: options.session,
       chat: options.chat,
       since: options.since,
       turnId: options.turnId,
       pendingId: options.pendingId,
+      view: options.full === true ? 'full' : 'compact',
     });
     const text = JSON.stringify(payload);
     host.assertClean(text);
@@ -184,6 +190,31 @@ export async function agents_watch(args) {
         session: payload.session && payload.session.session,
         chat: payload.chat && payload.chat.chat,
       }),
+    });
+  } catch (e) {
+    if (!host) return fail(redactUrls(e.message));
+    return fail(errorText(host.describeError(e)));
+  }
+}
+
+export async function agents_pending(args) {
+  let host = null;
+  try {
+    const options = args || {};
+    const { descriptors } = discover();
+    if (descriptors.length === 0) throw new Error('no local agent host is registered');
+
+    const descriptor = selectHosts(descriptors, options.host)[0];
+    host = hostFor(descriptor);
+
+    const payload = await host.pending({
+      session: options.session,
+      chat: options.chat,
+    });
+    const text = JSON.stringify(payload);
+    host.assertClean(text);
+    return okText(text, {
+      ui: boardUi({ host: descriptor.id, session: payload.session, chat: payload.chat }),
     });
   } catch (e) {
     if (!host) return fail(redactUrls(e.message));

@@ -645,6 +645,57 @@ export function projectChatState(state, { host }) {
   };
 }
 
+// The compact watch view (#102). A long turn's raw action stream and response
+// parts are what exhaust a caller's context, so the default watch response
+// carries neither: only what answers "what is this session doing right now and
+// what is waiting on a person?" — phase, active-turn identity, the task verdict
+// and its pending approvals (with toolCallId and options). Transcript and
+// events stay in the full view, which is opt-in.
+export function projectWatchCompact(payload) {
+  const compact = {
+    mode: 'compact',
+    host: payload.host,
+    protocolVersion: payload.protocolVersion,
+  };
+  if (payload.status !== undefined) compact.status = payload.status;
+  if (payload.activeSessions !== undefined) compact.activeSessions = payload.activeSessions;
+  if (payload.agents !== undefined) compact.agents = payload.agents;
+  if (payload.session) {
+    const session = payload.session;
+    compact.session = {
+      session: session.session,
+      host: session.host,
+      provider: session.provider,
+      title: session.title,
+      phase: session.phase,
+      lifecycle: session.lifecycle,
+      activity: session.activity,
+      paths: session.paths,
+    };
+  }
+  if (payload.chat) {
+    const chat = payload.chat;
+    compact.chat = {
+      chat: chat.chat,
+      host: chat.host,
+      phase: chat.phase,
+      lifecycle: chat.lifecycle,
+      interactivity: chat.interactivity,
+      // partKinds grows with the turn; the compact view carries only the count.
+      activeTurn: chat.activeTurn
+        ? { id: chat.activeTurn.id, startedAt: chat.activeTurn.startedAt, parts: chat.activeTurn.parts }
+        : null,
+      queuedMessages: chat.queuedMessages,
+      changes: chat.changes,
+    };
+  }
+  if (payload.task) compact.task = payload.task;
+  compact.cursor = payload.cursor;
+  compact.truncated = payload.truncated;
+  compact.eventsOmitted = Array.isArray(payload.events) ? payload.events.length : 0;
+  return compact;
+}
+
 // Fallback discovery when the session-level `inputNeeded` aggregate is absent or
 // empty: a chat's own active turn exposes tool calls parked in a confirmation
 // state. `kind:'approval'` matches the session-level projection so a caller can

@@ -1123,12 +1123,21 @@ client reconnect.
       and limit 20 (max 100). Returns opaque host/session handles, provider,
       status, decoded working directories, activity, and timestamps.
 
-  agents.watch — { host?, session?, chat?, since? }
-      Non-blocking drain of one session and one chat (default chat unless chat
-      is supplied), or host-root state when session is omitted. Returns current
-      snapshots and scoped action envelopes after the cursor. Cursors bind to
-      the actual session+chat and live only in RAM. Includes active/pending
-      turn state; finished-turn history is not fetched. Maximum 8 sessions.
+  agents.watch — { host?, session?, chat?, since?, turnId?, pendingId?, full? }
+      Non-blocking status read of one session and one chat (default chat unless
+      chat is supplied), or host-root state when session is omitted. COMPACT by
+      default: mode compact, phase, active-turn identity and part count, the
+      task projection, pending approvals, cursor and eventsOmitted — never a
+      transcript or raw event tail. full:true restores the complete payload
+      (transcript, scoped action envelopes). Cursors bind to the actual
+      session+chat and live only in RAM. Includes active/pending turn state;
+      finished-turn history is not fetched. Maximum 8 sessions.
+
+  agents.pending — { host?, session*, chat? }
+      Pending approvals/input for ONE chat and nothing else: toolCallId,
+      toolName, invocationMessage, confirmation type and offered options, plus
+      a cursor. No session state, chat state, transcript or events. An empty
+      pending array means nothing is waiting.
 
   agents.send — { host?, session*, chat?, text*, mode? }
       Explicitly instruct an existing full-interactivity chat. Nonblocking:
@@ -1695,7 +1704,8 @@ IMPORTANT RULES
         "telemetry.report": "telemetry_report",
 
         "agents.endpoints": "agents_endpoints", "agents.sessions": "agents_sessions",
-        "agents.watch": "agents_watch", "agents.send": "agents_send", "agents.cancel": "agents_cancel",
+        "agents.watch": "agents_watch", "agents.pending": "agents_pending",
+        "agents.send": "agents_send", "agents.cancel": "agents_cancel",
         "agents.approve": "agents_approve", "agents.create": "agents_create",
 
         "usage-monitor.usage_scan": "usage_scan", "usage-monitor.usage_status": "usage_status",
