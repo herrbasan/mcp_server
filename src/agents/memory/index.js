@@ -55,12 +55,48 @@ function truncateUtf8(str, maxBytes) {
     return buf.subarray(0, end).toString('utf8');
 }
 
+function describeType(value) {
+    if (value === null) return 'null';
+    if (Array.isArray(value)) return 'array';
+    return typeof value;
+}
+
+// Write-boundary guard: a non-string description used to be persisted and only
+// blew up later inside memoryVectorInput, poisoning the change-feed sync for
+// the whole bank (#106). Reject it before any nDB write happens.
+function requireDescription(value, toolName) {
+    if (typeof value !== 'string') {
+        throw new Error(`${toolName}: description must be a non-empty string (got ${describeType(value)})`);
+    }
+    if (value.trim() === '') {
+        throw new Error(`${toolName}: description must be a non-empty string (got empty string)`);
+    }
+    return value;
+}
+
 export function memoryVectorInput(description, data, maxChars) {
-    if (typeof description !== 'string') throw new Error(`memory: description must be a string (got ${description === null ? 'null' : typeof description})`);
+    if (typeof description !== 'string') throw new Error(`memory: description must be a string (got ${describeType(description)})`);
     const parts = [description];
     if (data) parts.push(serializeData(data));
     const combined = parts.join(' ');
     return combined.length > maxChars ? combined.slice(0, maxChars) : combined;
+}
+
+// A single malformed document must never wedge index sync: the change feed
+// replays every un-synced event on each write, so one throwing record would
+// keep the watermark behind forever (#106). Skip it loudly and let the
+// watermark advance past it.
+function tryMemoryToV2Doc(mem, { maxChars, context }) {
+    try {
+        return memoryToV2Doc(mem, { maxChars, principals: PRINCIPALS });
+    } catch (err) {
+        logger.error(
+            `[Memory] ${context}: skipping malformed memory ${mem?._id} (id ${mem?.id}) — ${err.message}`,
+            null,
+            'Memory'
+        );
+        return null;
+    }
 }
 
 export function memoryToV2Doc(mem, { maxChars = 6000, principals = PRINCIPALS } = {}) {
@@ -179,18 +215,24 @@ async function applyChangeBatch(batch) {
     const maxChars = CONFIG.maxMemoryChars || 6000;
     const upserts = [];
     const deletes = [];
+    let skipped = 0;
 
     for (const change of latest.values()) {
         if (!isMemoryDocId(change.id)) continue; // `_meta` and friends are not searchable
         if (change.kind === 'upsert') {
             if (!change.doc || change.doc._id !== change.id) {
-                throw new Error(`memory.syncMemoryIndex: upsert event for ${change.id} at seq ${change.seq} carries no matching doc`);
+                skipped++;
+                logger.warn(`[Memory] Index sync skipping malformed upsert ${change.id} at seq ${change.seq}: event carries no matching doc`, null, 'Memory');
+                continue;
             }
-            upserts.push(memoryToV2Doc(change.doc, { maxChars, principals: PRINCIPALS }));
+            const doc = tryMemoryToV2Doc(change.doc, { maxChars, context: `Index sync seq ${change.seq}` });
+            if (doc) upserts.push(doc);
+            else skipped++;
         } else if (change.kind === 'delete') {
             deletes.push(change.id);
         } else {
-            throw new Error(`memory.syncMemoryIndex: unknown change kind "${change.kind}" for ${change.id} at seq ${change.seq}`);
+            skipped++;
+            logger.warn(`[Memory] Index sync skipping unknown change kind "${change.kind}" for ${change.id} at seq ${change.seq}`, null, 'Memory');
         }
     }
 
@@ -198,7 +240,7 @@ async function applyChangeBatch(batch) {
     if (deletes.length > 0) await VDB_CLIENT.deleteIds('memory', deletes, { commit: false });
     if (upserts.length > 0 || deletes.length > 0) await VDB_CLIENT.commit('memory');
 
-    return { upserted: upserts.length, deleted: deletes.length };
+    return { upserted: upserts.length, deleted: deletes.length, skipped };
 }
 
 // Drains the change feed from `cursor` to the journal head. Every batch is
@@ -208,6 +250,7 @@ async function drainIncremental({ cursor, epoch }) {
     let syncedSeq = cursor;
     let upserted = 0;
     let deleted = 0;
+    let skipped = 0;
     let batches = 0;
 
     for (;;) {
@@ -225,6 +268,7 @@ async function drainIncremental({ cursor, epoch }) {
         const applied = await applyChangeBatch(batch);
         upserted += applied.upserted;
         deleted += applied.deleted;
+        skipped += applied.skipped;
         batches++;
 
         if (batch.to_seq > syncedSeq) {
@@ -234,7 +278,7 @@ async function drainIncremental({ cursor, epoch }) {
         if (!batch.has_more) break;
     }
 
-    return { syncedSeq, upserted, deleted, batches };
+    return { syncedSeq, upserted, deleted, skipped, batches };
 }
 
 // One frozen state, paged by `snapshot_id` so concurrent writes cannot make
@@ -281,8 +325,10 @@ async function rebuildIndex(reason) {
     const liveIds = new Set();
     const pending = [];
     let unchanged = 0;
+    let skipped = 0;
     for (const mem of live) {
-        const doc = memoryToV2Doc(mem, { maxChars, principals: PRINCIPALS });
+        const doc = tryMemoryToV2Doc(mem, { maxChars, context: `Index rebuild (${reason})` });
+        if (!doc) { skipped++; continue; }
         liveIds.add(doc.id);
         const { envelope_hash } = documentHashes(doc);
         const prev = existing.get(doc.id);
@@ -323,6 +369,7 @@ async function rebuildIndex(reason) {
         syncedSeq = catchUp.syncedSeq;
         upserted += catchUp.upserted;
         deleted += catchUp.deleted;
+        skipped += catchUp.skipped;
     }
 
     return {
@@ -333,7 +380,8 @@ async function rebuildIndex(reason) {
         upserted,
         deleted,
         unchanged,
-        catchUp: catchUp ? { upserted: catchUp.upserted, deleted: catchUp.deleted, batches: catchUp.batches, syncedSeq: catchUp.syncedSeq } : null,
+        skipped,
+        catchUp: catchUp ? { upserted: catchUp.upserted, deleted: catchUp.deleted, skipped: catchUp.skipped, batches: catchUp.batches, syncedSeq: catchUp.syncedSeq } : null,
     };
 }
 
@@ -373,6 +421,7 @@ async function runSync({ forceRebuild }) {
             syncedSeq: watermark.synced_seq,
             upserted: 0,
             deleted: 0,
+            skipped: 0,
         };
     }
 
@@ -384,6 +433,7 @@ async function runSync({ forceRebuild }) {
             syncedSeq: drained.syncedSeq,
             upserted: drained.upserted,
             deleted: drained.deleted,
+            skipped: drained.skipped,
             batches: drained.batches,
         };
     } catch (err) {
@@ -453,7 +503,8 @@ export async function memoryIntegrityCheck({ checkVectors = false } = {}) {
     const maxChars = CONFIG.maxMemoryChars || 6000;
     const expected = [];
     for (const mem of await iterMemoryDocs()) {
-        const doc = memoryToV2Doc(mem, { maxChars, principals: PRINCIPALS });
+        const doc = tryMemoryToV2Doc(mem, { maxChars, context: 'Integrity check' });
+        if (!doc) continue;
         const { content_hash, envelope_hash } = documentHashes(doc);
         expected.push({ id: doc.id, content_hash, envelope_hash });
     }
@@ -547,7 +598,7 @@ export async function init(context) {
         const syncStats = await syncMemoryIndex();
         logger.info(
             `[Memory] Index sync: ${syncStats.mode}${syncStats.reason ? ` (${syncStats.reason})` : ''} — ` +
-            `${syncStats.upserted} upserted, ${syncStats.deleted} deleted, watermark seq ${syncStats.syncedSeq}`,
+            `${syncStats.upserted} upserted, ${syncStats.deleted} deleted, ${syncStats.skipped ?? 0} skipped, watermark seq ${syncStats.syncedSeq}`,
             null,
             'Memory'
         );
@@ -621,7 +672,7 @@ export async function shutdown() {
 export async function memory_store(args, context) {
     const { gateway } = context;
     requireFields(args, ['description'], `${TOOL}.store`);
-    const description = args.description || args.text;
+    const description = requireDescription(args.description ?? args.text, `${TOOL}.store`);
     const category = args.category || 'notes';
     const confidence = args.confidence ?? 0.5;
     const { data } = args;
@@ -981,6 +1032,7 @@ export async function memory_update(args, context) {
     const { gateway } = context;
     const id = requireId(args.id, 'id', `${TOOL}.update`);
     const { description, category, confidence, data } = args;
+    if (description !== undefined) requireDescription(description, `${TOOL}.update`);
 
     const ndbId = await findNdbIdByMemId(id);
     if (!ndbId) {

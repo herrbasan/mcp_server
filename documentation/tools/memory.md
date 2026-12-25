@@ -54,7 +54,12 @@ dreaming deduplicates and organizes.
   `GET /v2/dbs/memories/changes?since=&limit=` in 500-event batches,
   deduplicating each batch by `_id` (highest `seq` wins) and skipping
   non-`mem_*` docs, then commits to nVDB **before** persisting the collection
-  watermark (`POST /v2/collections/memory/watermark`). Normal restarts are
+  watermark (`POST /v2/collections/memory/watermark`). A malformed change
+  (non-string `description`, missing doc, unknown kind) is **skipped and
+  logged** rather than thrown, so one bad record can never hold the watermark
+  behind and wedge every write (#106) — the same tolerance applies to rebuild
+  and integrity checks. `description` is validated as a non-empty string at the
+  write boundary (`store`/`update`) before any nDB write. Normal restarts are
   O(changes); a full scan only happens on a rebuild.
 - **Watermark / rebuild**: the watermark is `{ source_epoch_uuid, synced_seq }`.
   A missing watermark, a changed `source_epoch_uuid`, a degraded watermark, a
