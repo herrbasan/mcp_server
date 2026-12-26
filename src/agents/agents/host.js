@@ -174,6 +174,14 @@ const APPROVAL_KEYS = Object.freeze([
 
 const MODEL_KEYS = Object.freeze(['model', 'modelId']);
 const MODE_KEYS = Object.freeze(['mode']);
+// Worktree isolation (#107): live VS Code 1.148 exposes `isolation` with enum
+// ['folder', 'worktree'] (default 'worktree'). `folder` keeps the session in
+// the workspace folder itself — work lands on the repo's current branch. A host
+// may instead advertise a plain boolean worktree key.
+const WORKTREE_KEYS = Object.freeze(['worktree', 'useWorktree']);
+const ISOLATION_KEYS = Object.freeze(['isolation', 'workspaceIsolation']);
+const ISOLATION_FOLDER_VALUES = Object.freeze(['folder', 'none', 'master', 'workspace']);
+const ISOLATION_WORKTREE_VALUES = Object.freeze(['worktree', 'branch']);
 // Observed live on VS Code 1.148 / AHP 1.2.0 (issue #105): the resolveSessionConfig
 // schema carries model configuration only under this key, as
 // `{ type: 'object', title: 'Runtime Model Configuration', readOnly: true }` —
@@ -287,6 +295,38 @@ function turnMessageModel(chatState, turnId) {
   return null;
 }
 
+function pickWorktree(properties, worktree) {
+  if (typeof worktree !== 'boolean') {
+    throw new Error(`worktree must be a boolean (got ${worktree === null ? 'null' : typeof worktree})`);
+  }
+  for (const key of WORKTREE_KEYS) {
+    const property = properties[key];
+    if (!property || property.readOnly === true) continue;
+    if (property.type === 'boolean') return { key, value: worktree };
+    const offered = enumOf(property);
+    if (offered && offered.includes(worktree)) return { key, value: worktree };
+  }
+  for (const key of ISOLATION_KEYS) {
+    const property = properties[key];
+    if (!property || property.readOnly === true) continue;
+    const offered = enumOf(property);
+    if (!offered) continue;
+    const candidates = worktree ? ISOLATION_WORKTREE_VALUES : ISOLATION_FOLDER_VALUES;
+    const value = candidates.find((candidate) => offered.includes(candidate));
+    if (value !== undefined) return { key, value };
+    throw new Error(
+      `the host's ${key} property offers ${offered.join(', ')}, which cannot express worktree ${worktree} ` +
+        '(expected a folder/master value for false or a worktree value for true)',
+    );
+  }
+  const seen = Object.keys(properties).join(', ') || 'none';
+  throw new Error(
+    `the host's configuration schema offers no worktree preference (properties: ${seen}). ` +
+      'Nothing was created: instruct the agent in its first message to work directly on master, ' +
+      'or turn the worktree default off in the editor\'s agent settings.',
+  );
+}
+
 function pickApproval(properties, approval) {
   for (const candidate of APPROVAL_KEYS) {
     const property = properties[candidate.key];
@@ -310,12 +350,13 @@ function pickApproval(properties, approval) {
 // caller's validated overrides. Nothing is invented for a key the schema does
 // not advertise. `applied` records the exact property/key/value sent, so the
 // caller can be told when the host reports something else back.
-function buildConfig({ schema, values, model, mode, approval }) {
+function buildConfig({ schema, values, model, mode, approval, worktree }) {
   const requested = [];
   const applied = [];
   if (model !== undefined) requested.push('model');
   if (mode !== undefined) requested.push('mode');
   if (approval !== undefined) requested.push('approval');
+  if (worktree !== undefined) requested.push('worktree');
 
   const config = values && typeof values === 'object' ? { ...values } : {};
   if (!requested.length) return { config: Object.keys(config).length ? config : null, requested, applied };
@@ -347,6 +388,11 @@ function buildConfig({ schema, values, model, mode, approval }) {
     const picked = pickApproval(properties, approval);
     config[picked.key] = picked.value;
     applied.push({ preference: 'approval', key: picked.key, value: picked.value });
+  }
+  if (worktree !== undefined) {
+    const picked = pickWorktree(properties, worktree);
+    config[picked.key] = picked.value;
+    applied.push({ preference: 'worktree', key: picked.key, value: picked.value });
   }
   return { config: Object.keys(config).length ? config : null, requested, applied };
 }
@@ -1678,7 +1724,7 @@ export class Host {
   // subscribe snapshot names it and the state matches the request. Exactly one
   // createSession frame is ever sent — VS Code answers a duplicate same-URI
   // create rather than refusing it, so a retry would be a second session.
-  async create({ workspace, provider, model, mode, approval } = {}) {
+  async create({ workspace, provider, model, mode, approval, worktree } = {}) {
     if (typeof provider !== 'string' || !provider) {
       throw new Error(`provider must be a non-empty string (got ${JSON.stringify(provider)})`);
     }
@@ -1687,6 +1733,9 @@ export class Host {
     }
     if (model !== undefined && (typeof model !== 'string' || !model)) throw new Error('model must be a non-empty string');
     if (mode !== undefined && (typeof mode !== 'string' || !mode)) throw new Error('mode must be a non-empty string');
+    if (worktree !== undefined && typeof worktree !== 'boolean') {
+      throw new Error(`worktree must be a boolean (got ${worktree === null ? 'null' : typeof worktree})`);
+    }
 
     const workspacePath = assertWorkspacePath(workspace);
 
@@ -1713,9 +1762,9 @@ export class Host {
     try {
       resolved = await this.request('resolveSessionConfig', { channel: ROOT, provider, workingDirectory });
     } catch (e) {
-      if (model !== undefined || mode !== undefined || approval !== undefined) {
+      if (model !== undefined || mode !== undefined || approval !== undefined || worktree !== undefined) {
         throw new Error(
-          `cannot resolve the host's configuration schema for ${provider}, so ${[model !== undefined ? 'model' : null, mode !== undefined ? 'mode' : null, approval !== undefined ? 'approval' : null].filter(Boolean).join('/')} cannot be validated: ${this.redact(e.message)}`,
+          `cannot resolve the host's configuration schema for ${provider}, so ${[[model, 'model'], [mode, 'mode'], [approval, 'approval'], [worktree, 'worktree']].filter(([value]) => value !== undefined).map(([, name]) => name).join('/')} cannot be validated: ${this.redact(e.message)}`,
         );
       }
       resolved = { schema: null, values: null, error: this.redact(e.message) };
@@ -1726,6 +1775,7 @@ export class Host {
       model,
       mode,
       approval,
+      worktree,
     });
 
     const requestedSession = `${SESSION_PREFIX}${crypto.randomUUID()}`;
@@ -1964,6 +2014,21 @@ export class Host {
           verified: reportedModel === appliedModel.value,
         }
       : undefined;
+    // Worktree isolation is verified the same way: a host that silently ignored
+    // `worktree: false` and opened a worktree must not answer confirmed (#107).
+    const appliedWorktree = built.applied.find((entry) => entry.preference === 'worktree') || null;
+    const rawWorktreeValue = appliedWorktree && observedValues ? observedValues[appliedWorktree.key] : undefined;
+    const reportedWorktreeValue =
+      typeof rawWorktreeValue === 'string' || typeof rawWorktreeValue === 'boolean' ? rawWorktreeValue : null;
+    const worktreeVerification = appliedWorktree
+      ? {
+          requested: worktree,
+          property: appliedWorktree.key,
+          value: appliedWorktree.value,
+          reported: reportedWorktreeValue,
+          verified: reportedWorktreeValue === appliedWorktree.value,
+        }
+      : undefined;
     const creationBase = {
       ...payload,
       evidence,
@@ -1975,6 +2040,7 @@ export class Host {
       cursor: cursorOf(this.#headSeq(), chatScope(requestedSession, defaultChat)),
       ...(configuration ? { configuration } : {}),
       ...(modelVerification ? { model: modelVerification } : {}),
+      ...(worktreeVerification ? { worktree: worktreeVerification } : {}),
     };
     if (modelVerification && !modelVerification.verified) {
       return {
@@ -1986,6 +2052,20 @@ export class Host {
           `but SessionState.config.values reports ${reportedModel === null ? 'no model value' : JSON.stringify(reportedModel)}: ` +
           'the model is NOT verified, so this session is not confirmed on the requested model. ' +
           'The session exists at the returned handles — do not use it as the requested model. Nothing was retried.' +
+          (notes.length ? ` (${notes.join('; ')})` : ''),
+      };
+    }
+    if (worktreeVerification && !worktreeVerification.verified) {
+      return {
+        ...creationBase,
+        state: 'unconfirmed',
+        ready: false,
+        note:
+          `worktree ${JSON.stringify(worktreeVerification.requested)} was requested and sent as ` +
+          `${worktreeVerification.property}=${JSON.stringify(worktreeVerification.value)}, ` +
+          `but SessionState.config.values reports ${reportedWorktreeValue === null ? 'no value' : JSON.stringify(reportedWorktreeValue)}: ` +
+          'the isolation is NOT verified, so this session is not confirmed to work in the workspace folder. ' +
+          'The session exists at the returned handles — do not assume it works on the current branch. Nothing was retried.' +
           (notes.length ? ` (${notes.join('; ')})` : ''),
       };
     }

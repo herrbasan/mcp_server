@@ -310,7 +310,7 @@ export async function agents_approve(args) {
 
 // Strict key set: an ignored argument (a permission preference, a title) would
 // be a silent lie about what was asked for, so unknown keys are refused.
-const CREATE_KEYS = new Set(['host', 'workspace', 'provider', 'model', 'mode', 'approval']);
+const CREATE_KEYS = new Set(['host', 'workspace', 'provider', 'model', 'mode', 'approval', 'worktree']);
 
 export async function agents_create(args) {
   let host = null;
@@ -342,6 +342,7 @@ export async function agents_create(args) {
       model: options.model,
       mode: options.mode,
       approval: options.approval,
+      worktree: options.worktree,
     });
     const text = JSON.stringify(payload);
     host.assertClean(text);

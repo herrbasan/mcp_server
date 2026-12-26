@@ -336,6 +336,16 @@ an existing editor-owned host. Arguments:
   permission property. `autoApprove` uses `default|assisted|autoApprove`;
   `approvalMode` uses `manual|assisted|allow-all`. Unsupported preferences are
   refused before creation, never silently dropped.
+- `worktree?`: boolean (#107). Mapped onto whichever writable
+  `resolveSessionConfig` key the host advertises: a boolean `worktree` /
+  `useWorktree` property, or the `isolation` enum (`false → folder`,
+  `true → worktree`; live VS Code 1.148 shape `isolation: folder|worktree`,
+  default `worktree`). The session is `confirmed` only when
+  `SessionState.config.values` reports that mapped value; a missing or
+  different report returns `unconfirmed` with `worktree.verified:false`. When
+  the host exposes no worktree key the call is refused before any
+  `createSession` frame, naming the reported keys and pointing to the
+  first-message instruction (work directly on master) or the editor setting.
 
 The request is exactly one `createSession` with a fresh client-chosen
 `ahp-session:/<uuid>`, one workspace file URI, schema-resolved config, and a

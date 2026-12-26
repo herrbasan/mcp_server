@@ -394,6 +394,83 @@ test('create: approval maps onto "approvalMode" and "autoApprove" without hardco
   });
 });
 
+test('create: worktree false maps onto the live isolation enum and is verified (#107)', async () => {
+  await withFakeHost({}, async (fake, transport) => {
+    // Live VS Code 1.148 shape: isolation is the worktree switch, default worktree.
+    fake.state.configSchema = {
+      isolation: { type: 'string', title: 'Isolation', enum: ['folder', 'worktree'], default: 'worktree', readOnly: false, sessionMutable: false },
+      mode: { type: 'string', title: 'Agent Mode', enum: ['interactive', 'plan', 'autopilot'], default: 'interactive', sessionMutable: true },
+    };
+    fake.state.configValues = { mode: 'interactive', isolation: 'worktree' };
+    const host = liveHost(transport);
+
+    const noWorktree = await host.create({ workspace: WORKSPACE, provider: 'copilotcli', worktree: false });
+    assert.equal(noWorktree.state, 'confirmed');
+    assert.equal(fake.state.createParams[0].config.isolation, 'folder');
+    assert.deepEqual(noWorktree.worktree, { requested: false, property: 'isolation', value: 'folder', reported: 'folder', verified: true });
+
+    const withWorktree = await host.create({ workspace: WORKSPACE, provider: 'copilotcli', worktree: true });
+    assert.equal(withWorktree.state, 'confirmed');
+    assert.equal(fake.state.createParams[1].config.isolation, 'worktree');
+    assert.equal(withWorktree.worktree.verified, true);
+    await host.dispose();
+  });
+});
+
+test('create: worktree false maps onto a boolean worktree property (#107)', async () => {
+  await withFakeHost({}, async (fake, transport) => {
+    fake.state.configSchema = { worktree: { type: 'boolean', title: 'Use worktree' } };
+    fake.state.configValues = { worktree: true };
+    const host = liveHost(transport);
+
+    const created = await host.create({ workspace: WORKSPACE, provider: 'copilotcli', worktree: false });
+    assert.equal(created.state, 'confirmed');
+    assert.equal(fake.state.createParams[0].config.worktree, false);
+    assert.deepEqual(created.worktree, { requested: false, property: 'worktree', value: false, reported: false, verified: true });
+    await host.dispose();
+  });
+});
+
+test('create: worktree preference is refused before any frame when the host exposes no such key (#107)', async () => {
+  await withFakeHost({}, async (fake, transport) => {
+    fake.state.configSchema = {
+      autoApprove: { type: 'string', title: 'Approvals', enum: ['default', 'assisted', 'autoApprove'], default: 'default' },
+      mode: { type: 'string', title: 'Agent Mode', enum: ['interactive', 'plan', 'autopilot'], default: 'interactive' },
+    };
+    fake.state.configValues = { mode: 'interactive', autoApprove: 'default' };
+    const host = liveHost(transport);
+
+    await assert.rejects(
+      () => host.create({ workspace: WORKSPACE, provider: 'copilotcli', worktree: false }),
+      (error) =>
+        /offers no worktree preference/.test(error.message) &&
+        /properties: autoApprove, mode/.test(error.message) &&
+        /instruct the agent in its first message/.test(error.message),
+    );
+    assert.equal(createFrames(fake), 0, 'no createSession frame is sent after the refusal');
+    await host.dispose();
+  });
+});
+
+test('create: an ignored worktree request is reported unconfirmed, never confirmed (#107)', async () => {
+  await withFakeHost({}, async (fake, transport) => {
+    fake.state.configSchema = {
+      isolation: { type: 'string', title: 'Isolation', enum: ['folder', 'worktree'], default: 'worktree', readOnly: false },
+    };
+    fake.state.configValues = { isolation: 'worktree' };
+    fake.state.echoCreateConfig = false;
+    const host = liveHost(transport);
+
+    const created = await host.create({ workspace: WORKSPACE, provider: 'copilotcli', worktree: false });
+    assert.equal(created.state, 'unconfirmed');
+    assert.equal(created.worktree.requested, false);
+    assert.equal(created.worktree.reported, 'worktree');
+    assert.equal(created.worktree.verified, false);
+    assert.match(created.note, /isolation is NOT verified/);
+    await host.dispose();
+  });
+});
+
 test('create: an approval preference no offered key accepts is refused before any frame', async () => {
   await withFakeHost({}, async (fake, transport) => {
     fake.state.configSchema = { autoApprove: { type: 'string', enum: ['default'] } };
