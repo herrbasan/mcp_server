@@ -1,15 +1,15 @@
 {
     "agent": "nconvert",
-    "description": "Universal document ingest into a layered MD-Blocks artefact (nConvert, Rust core). Converts anything thrown at it into a self-contained item under storage 'ingest/': summary.md (L0, retrieval summary), document.md (L1, structured text), assets/ and pages/ (L2, visuals), original file (L3, byte-exact), and item.json (the manifest with identity, provenance, layers). Optional depth:'deep' renders every PDF page with PDFium and has a vision model reconstruct structure over the mechanically extracted text. Magic-byte detection is authoritative; unknown or corrupt input fails loudly with a diagnosis. Phase M1 formats: txt, csv, tsv, md (validated passthrough), json, yaml, toml, xml. PDF is live; html, office formats, e-books, mail, OCR follow.",
+    "description": "Standalone nConvert microservice tools. Mechanical conversion writes self-contained items under the service's configured storage/ingest folder: document.md, meta.json, item.json, optional assets/ and original.<ext>. The HTTP service uses an isolated Rust/PDFium worker and requires no nDB, nDeck, Node or MCP runtime. Deep/OCR, summaries, audit, queues and the legacy review UI are not part of this first slice.",
     "tools": [
         {
             "name": "nconvert_convert",
-            "description": "Ingest one file into a layered artefact under storage 'ingest/'. Produces original.<ext> (provenance copy), document.md (L1 MD-Blocks + conversion frontmatter), meta.json (detection verdict, stats, all warnings), item.json (manifest), and assets/ when the format carries binaries. Conversion runs in the nDeck service; this tool proxies to it and fails loudly if the service is down. The MECHANICAL lane is live for every supported format. depth 'deep', OCR of scans/standalone images, summary generation and the independent audit are NOT available yet and answer with an explicit refusal — they never degrade silently to mechanical output. Detection is by magic bytes; the extension only breaks ties. Unknown formats, corrupt containers and limit breaches are hard errors carrying the diagnosis. Read the warnings in the response: they mark every absorbed variance. Repeat submits of the same bytes with the same settings reuse the existing item; pass force:true to reconvert.",
+            "description": "Convert one server-side document mechanically through the standalone nConvert microservice. Writes document.md, meta.json, item.json, optional assets/ and original.<ext> under configured storage/ingest. Returns the manifest and absolute artefact paths. Identical bytes + engine + settings reuse the existing item; force:true creates a new one. Deep/OCR is explicitly refused. No nDB or nDeck appears in the path.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Storage-relative path (or absolute path) of the file to ingest." },
-                    "depth": { "type": "string", "enum": ["mechanical", "deep"], "description": "mechanical (default): deterministic text + embedded-image extraction. deep (PDF only): renders every page with PDFium and has a vision model reconstruct structure over the mechanically extracted text. Deep keeps document.mechanical.md beside the result and reports per-chunk text coverage." },
+                    "depth": { "type": "string", "enum": ["mechanical", "deep"], "description": "mechanical (default) is live. deep is refused explicitly; no deep worker or vision queue is claimed." },
                     "assets": { "type": "boolean", "description": "Extract binary assets (images, audio, video, attachments) into assets/. Default true." },
                     "keepOriginal": { "type": "boolean", "description": "Copy the source file into the item as original.<ext> (layer L3). Default true." },
                     "ocr": { "type": "string", "description": "OCR provider name for scans/photos (capability contract in §11 D1 of the spec). Providers land in M5; the default will be gateway vision." },
@@ -21,12 +21,12 @@
         },
         {
             "name": "nconvert_enqueue",
-            "description": "Submit an ingest job — identical routing to nconvert.convert (mechanical converts inline and returns the full artefact report; deep or oversized input is QUEUED and returns a job handle instead of blocking for minutes). Alias of nconvert.convert, named for clients that want to express async intent.",
+            "description": "Alias of nconvert.convert for callers expressing async intent. The standalone first slice still converts inline and returns the completed item; it does not create a queued job.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Storage-relative path (or absolute path) of the file to ingest." },
-                    "depth": { "type": "string", "enum": ["mechanical", "deep"], "description": "mechanical (default): inline. deep (PDF): queued — one heavy job runs at a time." },
+                    "depth": { "type": "string", "enum": ["mechanical", "deep"], "description": "mechanical (default) runs inline. deep is refused; no heavy queue exists." },
                     "assets": { "type": "boolean" },
                     "keepOriginal": { "type": "boolean" },
                     "name": { "type": "string" },
@@ -37,7 +37,7 @@
         },
         {
             "name": "nconvert_jobs",
-            "description": "List ingest jobs: the queue (queued/running, with live positions) and recent history, newest first. Running jobs show their active step (rendering 4/82, vision 2/11 with coverage).",
+            "description": "NOT AVAILABLE in the standalone filesystem-only slice: conversions run inline and no job history is persisted. Calling this tool returns an explicit refusal.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -48,7 +48,7 @@
         },
         {
             "name": "nconvert_job",
-            "description": "One job in detail: full step list with statuses and per-step i/n progress, result item or error, cancellation state.",
+            "description": "NOT AVAILABLE: the standalone service does not persist job records. Use the item id returned by nconvert.convert.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -78,7 +78,7 @@
         },
         {
             "name": "nconvert_items",
-            "description": "List ingested items (the artefact registry), newest first: id, source, format, depth, section/page counts and which layers each item carries. This is the discovery entry point for the ingested corpus.",
+            "description": "NOT AVAILABLE yet: the standalone service has no item-list route. The convert response returns the item id, manifest and artefact paths directly.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -88,7 +88,7 @@
         },
         {
             "name": "nconvert_fetch",
-            "description": "Read one layer of an ingested item. Layers: 'document' (L1 full MD-Blocks text, or a single section with section:N) — start here; 'mechanical' (deterministic conversion kept beside a deep result); 'verification' (audit report, when one exists); 'page' (L2 rasterized page image path, page:N); 'asset' (L2 extracted image/attachment path, asset:\"name\"); 'original' (L3 byte-exact source path); 'summary' (L0 — not generated yet, the refusal names why). Text layers return content; binary layers return a storage path and URL for the caller to open, attach, or ingest.",
+            "description": "NOT AVAILABLE yet through MCP: the standalone first slice has no layer-fetch route. Read the document/meta/original paths returned by nconvert.convert directly. Calling this tool returns an explicit refusal.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -104,7 +104,7 @@
         },
         {
             "name": "nconvert_verify",
-            "description": "Independent audit of an already-ingested item — NOT AVAILABLE YET in the nDeck service: it needs a large-context model through the Gateway, which arrives with Pass 2. Calling it returns an explicit refusal naming that reason; it does not silently degrade.",
+            "description": "NOT AVAILABLE in the standalone filesystem-only service: independent audit requires a later inference/audit contract. Calling this tool returns an explicit refusal.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -117,7 +117,7 @@
         },
         {
             "name": "nconvert_summarize",
-            "description": "Rewrite the L0 retrieval summary of an already-ingested item — NOT AVAILABLE YET in the nDeck service: it needs the LLM Gateway client and tier routing that arrive with Pass 2. Calling it returns an explicit refusal naming that reason; use nconvert.fetch layer 'document' meanwhile.",
+            "description": "NOT AVAILABLE in the standalone filesystem-only service: L0 summary generation requires a later inference contract. Read document.md from the convert result paths meanwhile.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

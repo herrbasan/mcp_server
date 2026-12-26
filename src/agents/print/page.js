@@ -65,7 +65,7 @@ async function main() {
         output,
         nui: window.nui,
         source: job.source,
-        base: `${location.origin}/source/${job.token}/`,
+        base: new URL(job.base, location.origin).href,
         requested: job.options
     });
     document.getElementById('print-page-options').textContent =

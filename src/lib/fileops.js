@@ -755,7 +755,10 @@ export function createFileOps({ root, translator = null }) {
             const text = buf.toString('utf8') + trailing;
             const parts = text.split('\n');
             trailing = parts[0];
-            for (let i = parts.length - 1; i >= 1; i--) {
+            // A terminal newline is the delimiter after the last content line,
+            // not an additional empty line to count toward tail N.
+            const last = pos + readSize === fileSize && parts.at(-1) === '' ? parts.length - 2 : parts.length - 1;
+            for (let i = last; i >= 1; i--) {
                 chunks.unshift(parts[i]);
                 lineCount++;
                 if (lineCount >= n) break;

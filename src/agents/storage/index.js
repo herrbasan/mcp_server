@@ -6,7 +6,7 @@ import { createProgressReporter } from '../../utils/progress-reporter.js';
 import { createTranslatorFromConfig } from './path-translator.js';
 import { createFileOps, joinNormalizedTail } from '../../lib/fileops.js';
 import { requireFields } from '../../utils/require-fields.js';
-import { searchDocuments, searchRequestInfo, describeRejection, formatSearchTiming } from '../vdb/index.js';
+import { searchDocuments, searchRequestInfo, describeRejection, serializeSearchTiming } from '../vdb/index.js';
 import { assessRelevance } from '../vdb/relevance.js';
 import * as resources from './resource-provider.js';
 
@@ -229,8 +229,14 @@ export async function init(context) {
         // Method guard: only handle GET/HEAD, pass through PUT etc. to the next handler.
         app.use('/storage', (req, res, next) => {
             if (req.method !== 'GET' && req.method !== 'HEAD') return next();
-            const urlPath = req.path.replace(/^\//, '');
-            if (!urlPath || urlPath === '/') return next(); // let /storage itself fall through
+            const rawPath = req.path.replace(/^\//, '');
+            if (!rawPath || rawPath === '/') return next(); // let /storage itself fall through
+            let urlPath;
+            try {
+                urlPath = rawPath.split('/').map(segment => decodeURIComponent(segment)).join('/');
+            } catch (err) {
+                return res.status(400).json({ error: `Malformed percent-encoding in storage path: ${err.message}` });
+            }
             let target;
             try {
                 target = safeResolve(urlPath);
@@ -760,12 +766,14 @@ export async function storage_search(args, context) {
     pr.done('Search complete');
 
     const assessment = assessRelevance(results, { rerankActive: info.rerankActive, floor: info.floor });
+    const timing = serializeSearchTiming(results.timing);
     if (assessment.rejected) {
         return {
             content: [{
                 type: 'text',
-                text: `mode: ${mode} | ${formatSearchTiming(results.timing)}\n${describeRejection(assessment, results, 'storage matches')}\n\nRaw results:\n${JSON.stringify(results, null, 2)}`
-            }]
+                text: `mode: ${mode} | ${timing.text}\n${describeRejection(assessment, results, 'storage matches')}\n\nRaw results:\n${JSON.stringify(results, null, 2)}`
+            }],
+            tookMs: timing.tookMs
         };
     }
 
@@ -786,8 +794,9 @@ export async function storage_search(args, context) {
     return {
         content: [{
             type: 'text',
-            text: `mode: ${mode} | ${formatSearchTiming(results.timing)}\nStorage search results (${results.length}):\n\n${formatted || 'No matches.'}\n\nRaw results:\n${JSON.stringify(results, null, 2)}`
-        }]
+            text: `mode: ${mode} | ${timing.text}\nStorage search results (${results.length}):\n\n${formatted || 'No matches.'}\n\nRaw results:\n${JSON.stringify(results, null, 2)}`
+        }],
+        tookMs: timing.tookMs
     };
 }
 
@@ -835,8 +844,10 @@ export async function storage_copy(args) {
     const { from, to, overwrite } = args;
     logger.info(`[Storage] storage_copy: "${from}" → "${to}"`, null, 'Storage');
     const engineResult = await OPS.copy(from, to, { overwrite: !!overwrite });
-    // engineResult.size is only set for file copies; directory copies verify existence only.
-    const proof = engineResult.size !== undefined ? verifyFile(to, engineResult.size) : { verified: fs.existsSync(safeResolve(to)) };
+    // Directory Stats also expose size; select verification by the destination type.
+    const proof = fs.statSync(safeResolve(to)).isDirectory()
+        ? { verified: true }
+        : verifyFile(to, engineResult.size);
     logger.info(`[Storage] storage_copy OK: "${from}" → "${to}" (${engineResult.size ?? 'dir'}B, verified)`, null, 'Storage');
     return result(true, 'storage_copy', `${from} -> ${to}`, { ...engineResult, ...proof });
 }

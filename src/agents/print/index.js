@@ -59,6 +59,21 @@ function confined(root, relative) {
     return resolved;
 }
 
+function withinRoot(root, candidate) {
+    const relative = path.relative(root, candidate);
+    return relative === '' || (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative));
+}
+
+// The URL carries the document's directory below the token. URL normalization
+// can then consume "../" segments without consuming the token itself. The
+// server maps that virtual path back below this job's explicit allowed root.
+export function sourceBaseUrl(token, sourceRoot, baseDir) {
+    if (!withinRoot(sourceRoot, baseDir)) throw new Error('print.render: document base escapes source root');
+    const relative = path.relative(sourceRoot, baseDir);
+    const prefix = relative.split(path.sep).filter(Boolean).map(encodeURIComponent).join('/');
+    return `/source/${token}/${prefix ? prefix + '/' : ''}`;
+}
+
 function serveFile(res, absolute) {
     if (!fs.existsSync(absolute) || !fs.statSync(absolute).isFile()) {
         res.writeHead(404).end('not found');
@@ -71,8 +86,8 @@ function serveFile(res, absolute) {
     fs.createReadStream(absolute).pipe(res);
 }
 
-function renderHtml(token, source, options) {
-    const payload = JSON.stringify({ token, source, options }).replaceAll('<', '\\u003c');
+function renderHtml(token, source, options, base) {
+    const payload = JSON.stringify({ token, source, options, base }).replaceAll('<', '\\u003c');
     return `<!doctype html>
 <html lang="en">
 <head>
@@ -123,7 +138,7 @@ async function handleRequest(req, res) {
                 return;
             }
             res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-            res.end(renderHtml(job.token, job.source, job.options));
+            res.end(renderHtml(job.token, job.source, job.options, job.base));
             return;
         }
         const source = /^\/source\/([0-9a-f-]+)\/(.*)$/.exec(url.pathname);
@@ -133,7 +148,7 @@ async function handleRequest(req, res) {
                 res.writeHead(404).end('source not found');
                 return;
             }
-            serveFile(res, confined(job.baseDir, decodeURIComponent(source[2])));
+            serveFile(res, confined(job.sourceRoot, decodeURIComponent(source[2])));
             return;
         }
         res.writeHead(404).end('not found');
@@ -530,9 +545,10 @@ async function applyBreaks(page, options) {
     });
 }
 
-async function openPrintPage({ source, baseDir, options }) {
+async function openPrintPage({ source, baseDir, sourceRoot, options }) {
     const token = crypto.randomUUID();
-    jobs.set(token, { token, source, options, baseDir });
+    const base = sourceBaseUrl(token, sourceRoot, baseDir);
+    jobs.set(token, { token, source, options, sourceRoot, base });
     const started = Date.now();
     const marks = {};
     const stamp = (name) => { marks[name] = Date.now() - started; };
@@ -711,6 +727,9 @@ export async function createRenderSession(args = {}) {
     if (Boolean(args.path) === Boolean(args.markdown)) throw new Error('print.render: provide exactly one of path or markdown');
     const sourcePath = args.path ? resolveExisting(args.path, 'print.render') : null;
     const baseDir = sourcePath ? path.dirname(sourcePath) : resolveBase(args.basePath);
+    const sourceRoot = sourcePath
+        ? withinRoot(storageRoot, sourcePath) ? storageRoot : path.parse(sourcePath).root
+        : baseDir;
     let runtime = null;
     let signature = null;
 
@@ -742,7 +761,7 @@ export async function createRenderSession(args = {}) {
         const warm = Boolean(runtime) && next === signature;
         if (runtime && !warm) await close();
         if (!runtime) {
-            runtime = await openPrintPage({ source, baseDir, options });
+            runtime = await openPrintPage({ source, baseDir, sourceRoot, options });
             const pageOptions = runtime.rendered.options;
             signature = signatureFor(pageOptions.style, pageOptions.format, pageOptions.orientation, pageOptions.sectionPages);
         }

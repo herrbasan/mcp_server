@@ -67,7 +67,7 @@ Config (root `config.json` → `agents.storage`):
 | `storage.list` | `path?`, `recursive?`, `detail?` compact\|full, `sort?` name\|modified | Compact (default): one line per entry — human size, created + modified (UTC), name; `✓` marks dirs containing an `Agents.md` briefing (read it first — directory-specific instructions); 2000-entry cap with TRUNCATED flag. `sort:'modified'` = files newest-first. `full`: JSON with ISO timestamps. Recursive renders grouped by subdirectory. |
 | `storage.recent` | `path?`, `limit?` (default 20, max 200), `ignoreDirs?` (default `['nvdb','forge','temp','_trash']`) | N most recently modified files — "what was recently worked on". |
 | `storage.search_file` | `query*`, `path?`, `limit?` (default 20, max 200) | Find by NAME (exact basename first `=`, substring `~`). No embeddings. |
-| `storage.search` | `query*`, `folder?`, `extension?`, `top_k?` (default 10), `include_content?` | Semantic content search via the vdb agent (`storage` collection). |
+| `storage.search` | `query*`, `folder?`, `extension?`, `top_k?` (default 10), `include_content?` | Semantic content search via the vdb agent (`storage` collection). Success, empty, and rejected responses carry top-level numeric `tookMs`; it matches the `took:` text and measures backend retrieval only. |
 | `storage.grep` | `path?`, `pattern*` (JS regex), `maxMatches?`, `context?` (lines), `ignoreCase?` | Line matches + truncated flag. |
 | `storage.find` | `path?`, `marker*` (aliases `oldString`, `pattern`), `occurrence?` | Probe: does this exact string exist? Returns found/count/line/offset/snippet — content never enters context. Pre-flight for `storage.replace`. |
 
@@ -81,7 +81,7 @@ Config (root `config.json` → `agents.storage`):
 | `storage.replace` | `path*`, `marker*` (alias `oldString`), `replacement*` (alias `newString`), `occurrence?` first\|last\|all | Targeted marker swap, server-side, line-ending-agnostic multi-line markers. Marker-not-found errors are diagnostics: file size, closest anchor, line number, nearby snippet. Result gets the same frontmatter guard as `write`. Verify size is the true on-disk byte count (CRLF-safe, #54/#55). |
 | `storage.batch` | `ops*: [{op, …args}]`, `onError?` collect\|abort | Mixed ops in one atomic call. |
 | `storage.move` | `from*`, `to*` | Rename/relocate. Refuses to overwrite. |
-| `storage.copy` | `from*`, `to*`, `overwrite?` | Copies; snapshots destination's prior content when overwriting. |
+| `storage.copy` | `from*`, `to*`, `overwrite?` | Copies files or directories and verifies the destination's actual type; snapshots destination's prior content when overwriting. |
 | `storage.delete` | `path*`, `recursive?` (required for non-empty dirs), `trash?` | Default PERMANENT. `trash: true` → soft delete to `_trash/<timestamp>/<original-path>` (VDB-excluded, still listable/readable), returns `trashPath` + `restorableVia`. |
 | `storage.restore` | `path*` (inside `_trash`) | Undoes a trash. Destination collision → `.restored-<ts>` suffix, never overwrites. |
 
@@ -109,10 +109,11 @@ tools for clients that only speak `tools/call`.
 
 - `GET /storage` — root listing JSON.
 - `GET /storage/<path>` — serves file content with mime guessing; directories
-  return a listing JSON. 403 on confinement errors, 404 when missing. Supports
-  HTTP byte ranges (`Accept-Ranges: bytes`, single-range `206` + `Content-Range`,
-  `416` when the start is past EOF) and always sends `Content-Length` — media
-  elements need both to report a duration and allow seeking.
+  return a listing JSON. Each path segment is percent-decoded before confinement;
+  malformed percent-encoding returns 400, confinement errors 403, missing paths
+  404. Supports HTTP byte ranges (`Accept-Ranges: bytes`, single-range `206` +
+  `Content-Range`, `416` when the start is past EOF) and always sends
+  `Content-Length` — media elements need both to report a duration and allow seeking.
 - `PUT /storage/<path>` — raw binary upload (any Content-Type), streamed to a
   temp file then atomically renamed. Enforces `maxWriteSize` with 413.
   Bypasses MCP JSON-RPC transport limits — the right channel for large blobs.

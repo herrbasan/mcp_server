@@ -1,4 +1,41 @@
-# nConvert — Universal Document Ingest
+# nConvert — Standalone Conversion Microservice
+
+**Current contract (2026-12-06):** canonical code and the specification of
+record live in `D:\DEV\nConvert` (`docs/SPEC.md`). `nconvert-service` exposes
+nHttp/nLogger on `127.0.0.1:3520` by default; `nconvert-worker` alone links the
+Rust engine/PDFium. nPM supervises the Workshop deployment and this repo's agent
+is only an HTTP tool adapter. No nDB, nDeck or NAPI fallback participates.
+
+The nPM deployment sets `NCONVERT_INPUT_ROOT=D:\MCP_Storage` and
+`NCONVERT_INGEST_DIR=D:\MCP_Storage\ingest`. The standalone binary's portable
+default is `./storage/ingest` relative to its config file.
+
+## Current MCP tools
+
+| Method | Args | Current behavior |
+|---|---|---|
+| `nconvert.convert` / `enqueue` | `{ path*, depth?, assets?, keepOriginal?, ocr?, name?, force? }` | Mechanical inline conversion; returns `{ result, manifest, reused }` and absolute artefact paths. Storage-relative paths resolve against `agents.storage.root`. Same bytes + engine + settings reuse; `force: true` creates a new item. Deep/OCR refuses. |
+| `nconvert.capabilities` | `{}` | Engine identity/formats, limits, filesystem storage and named unavailable lanes. |
+| `nconvert.jobs` / `job` / `cancel` | legacy | **Unavailable:** no persisted queue/job history in this slice. |
+| `nconvert.items` / `fetch` | legacy | **Unavailable through MCP:** use the item id and document/meta/original paths returned by convert. |
+| `nconvert.summarize` / `verify` | legacy | **Unavailable:** later inference/audit contracts. |
+
+Each successful item contains `document.md`, `meta.json`, `item.json`, optional
+`assets/`, and `original.<ext>` by default. No inline document bytes cross the
+worker control pipe. The legacy `/nconvert` UI, upload route, job REST/SSE and
+`/files` proxy are not initialized by this adapter slice.
+
+`npm run test:nconvert` spawns an isolated temporary service and verifies the
+MCP adapter end to end. Starting the registered nPM service or restarting
+`agent_orchestrator` to load the adapter is a human lifecycle action.
+
+---
+
+# Legacy Engine & Deep-Pipeline Reference
+
+Everything below preserves engine behavior and the former nDeck-backed MCP/UI
+integration for migration context. It is **not** the current standalone tool
+availability contract above.
 
 One engine turns any document into a **layered artefact** in a fixed store:
 `storage/ingest/`.

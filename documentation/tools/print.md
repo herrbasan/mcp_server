@@ -23,7 +23,9 @@ Markdown or MD-Blocks renderer.
 Input is exactly one of:
 
 - `path` — Markdown file, storage-relative or absolute. Relative media resolves
-  against the file's directory.
+  against the file's directory, including parent-relative paths such as
+  `../visuals/plate.webp`. The token-scoped source route stays below the storage
+  root, or below the filesystem root of an absolute source outside storage.
 - `markdown` — inline MD-Blocks source. `basePath` sets the relative-media base
   and defaults to the storage root.
 

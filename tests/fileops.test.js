@@ -298,6 +298,15 @@ test('readWindow: tail N on 10000-line file', async () => {
     cleanup(root);
 });
 
+test('readWindow: tail N with a terminal newline', async () => {
+    const root = freshRoot();
+    const ops = createFileOps({ root });
+    await ops.write('lines.txt', 'one\ntwo\nthree\nfour\n');
+    const r = await ops.readWindow('lines.txt', { tail: 2 });
+    assert.equal(r.content, 'three\nfour');
+    cleanup(root);
+});
+
 test('readWindow: tail larger than file', async () => {
     const root = freshRoot();
     const ops = createFileOps({ root });

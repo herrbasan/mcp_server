@@ -1,7 +1,7 @@
 # fileops — Shared File-Operations Layer
 
 Reference documentation for the `fileops` module: what it is, how it's wired,
-and the contracts consumers rely on. Last verified 2026-09-07 (snapshot +
+and the contracts consumers rely on. Last verified 2026-12-05 (snapshot +
 temp-cleanup engine tests green).
 
 ## What it is
@@ -19,7 +19,7 @@ context involvement.
 
 ```
 src/lib/fileops.js          — the module (ES module)
-tests/fileops.test.js       — node:test suite (55 tests)
+tests/fileops.test.js       — node:test suite (56 tests)
 tests/fileops-snapshot.test.js — snapshot + temp-cleanup tests (13 tests)
 tests/fileops.bench.js      — manual benchmark
 ```
@@ -170,12 +170,12 @@ registrations:** (1) agent `config.json` schema, (2) agent `index.js` handler
 export, (3) `COMPACT_TO_LEGACY` entry in `server.js`. Missing (3) →
 `Unknown method` even though the tool is correctly registered.
 
-## Verified state (2026-09-07)
+## Verified state (2026-12-05)
 
 - `tests/fileops-snapshot.test.js`: 13/13 green — snapshots for
   write/replace/remove/copy-overwrite, retention (10 per path),
   same-second collision counter, `.backups` exclusion, failed-rename temp
   cleanup + error surfacing.
-- `tests/fileops.test.js`: 54 pass, 1 symlink env-skip (Windows without dev mode).
+- `tests/fileops.test.js`: 55 pass, 1 symlink env-skip (Windows without dev mode).
 - Live-server smoke (storage_write/replace/delete via workshop tools
   returning `previousVersion`) lands on next server restart.
