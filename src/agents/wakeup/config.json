@@ -1,0 +1,32 @@
+{
+    "agent": "wakeup",
+    "description": "Deterministic session-start wake-up brief assembling live environment, recent memories + map pulse, partnership history (the-between), and deliberate commitments into one compact four-section view (Now, Recent, Us, Commitments).",
+    "dependsOn": ["memory", "notepad", "telemetry", "usage-monitor"],
+    "tools": [
+        {
+            "name": "wakeup_brief",
+            "description": "Assemble one compact, deterministic session-start wake-up brief with four sections: Now (telemetry, services, alerts, LLM quotas), Recent (genuinely recent memories + dream-map pulse + optional topic recall), Us (recent partnership history from the-between), and Commitments (notepad deadlines, active tasks, optional context view). Carries per-source timestamps and loud per-source failure notices instead of hiding missing data. Read-only; preserves per-owner isolation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "topic": {
+                        "type": "string",
+                        "description": "Optional focus query — runs memory.recall (top 4) for this topic and attaches the hits under Recent."
+                    },
+                    "context": {
+                        "type": "string",
+                        "description": "Optional notepad context name (e.g. 'infrastructure', 'blog') to surface open tasks and pins for that project under Commitments."
+                    },
+                    "recentLimit": {
+                        "type": "number",
+                        "description": "Max newest non-between memories to list under Recent (integer 1-20, default 6)."
+                    },
+                    "betweenLimit": {
+                        "type": "number",
+                        "description": "Max newest the-between entries to list under Us (integer 1-15, default 5)."
+                    }
+                }
+            }
+        }
+    ]
+}

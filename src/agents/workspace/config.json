@@ -1,0 +1,65 @@
+{
+    "agent": "workspace",
+    "description": "Read-only access to explicitly configured source-tree mounts. Paths are mount-relative; every mount is non-indexed and read-only. Sensitive environment, credential, key, service-account and VCS-metadata paths are denied. Use workspace_grep to locate text, then workspace_read for only the byte or line window needed.",
+    "tools": [
+        {
+            "name": "workspace_stat",
+            "description": "Return file/directory metadata without reading content. Requires mount; path defaults to the mount root.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mount": { "type": "string", "description": "Configured mount name, e.g. dev" },
+                    "path": { "type": "string", "description": "Mount-relative path; omit for the mount root" }
+                },
+                "required": ["mount"]
+            }
+        },
+        {
+            "name": "workspace_read",
+            "description": "Read a bounded UTF-8 window from a file. With no window arguments, returns at most the configured byte limit from offset 0. Use offset+length for a byte window, head for the first N lines, or tail for the last N lines; these modes are mutually exclusive. Returns totalBytes, returnedBytes, the window and content; byte ranges also include truncation and nextOffset. Large single-line head/tail windows that exceed the byte limit are rejected; retry with offset+length.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mount": { "type": "string", "description": "Configured mount name, e.g. dev" },
+                    "path": { "type": "string", "description": "Mount-relative file path" },
+                    "offset": { "type": "integer", "minimum": 0, "description": "Byte offset; requires length" },
+                    "length": { "type": "integer", "minimum": 1, "description": "Bytes to return from offset; capped by server config" },
+                    "head": { "type": "integer", "minimum": 1, "description": "Return the first N lines" },
+                    "tail": { "type": "integer", "minimum": 1, "description": "Return the last N lines" }
+                },
+                "required": ["mount", "path"]
+            }
+        },
+        {
+            "name": "workspace_list",
+            "description": "List a mount-relative directory with bounded results. Shallow by default; recursive and glob pattern are optional. Sensitive files are omitted and truncation is reported.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mount": { "type": "string", "description": "Configured mount name, e.g. dev" },
+                    "path": { "type": "string", "description": "Mount-relative directory; omit for the mount root" },
+                    "recursive": { "type": "boolean", "description": "Recurse into subdirectories (default false)" },
+                    "pattern": { "type": "string", "description": "Optional fileops glob such as **/*.js" },
+                    "limit": { "type": "integer", "minimum": 1, "description": "Maximum entries; capped by server config" }
+                },
+                "required": ["mount"]
+            }
+        },
+        {
+            "name": "workspace_grep",
+            "description": "Regex-search one file or a directory tree without reading whole files into model context. Directory searches skip sensitive files, node_modules, .git and .backups. Returns matching lines with optional context, scannedFiles and truncation. Use maxMatches to bound the response, then workspace_read around a promising file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mount": { "type": "string", "description": "Configured mount name, e.g. dev" },
+                    "path": { "type": "string", "description": "Mount-relative file or directory; omit for the mount root" },
+                    "pattern": { "type": "string", "description": "JavaScript regular expression" },
+                    "maxMatches": { "type": "integer", "minimum": 1, "description": "Maximum matches; capped by server config" },
+                    "context": { "type": "integer", "minimum": 0, "maximum": 5, "description": "Lines before and after each match (default 0)" },
+                    "ignoreCase": { "type": "boolean", "description": "Case-insensitive matching (default false)" }
+                },
+                "required": ["mount", "pattern"]
+            }
+        }
+    ]
+}

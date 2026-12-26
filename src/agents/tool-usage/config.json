@@ -1,0 +1,18 @@
+{
+    "agent": "tool_usage",
+    "description": "Privacy-conscious workshop tool execution metrics. The shared loader records completed calls asynchronously into the dedicated tool_usage nDB database; this agent exposes aggregated usage without recording its own stats calls.",
+    "tools": [
+        {
+            "name": "tool_usage_stats",
+            "description": "Aggregate completed workshop tool calls from the retained raw rows. Optional days (positive integer, most recent N days), tool (canonical native name such as vdb_search), and client filters. Returns totals plus by-tool, by-client and daily aggregates with counts, errors and durations. Arguments are never stored. This inspection method is excluded from its own metrics.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "days": { "type": "number", "description": "optional positive integer; omit for all retained history" },
+                    "tool": { "type": "string", "description": "canonical native tool name, e.g. vdb_search" },
+                    "client": { "type": "string", "description": "exact client identity exposed by the transport" }
+                }
+            }
+        }
+    ]
+}
