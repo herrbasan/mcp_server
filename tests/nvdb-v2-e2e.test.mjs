@@ -81,6 +81,16 @@ const mockGateway = {
     },
 };
 
+function assertTookMs(result, label, { textTiming = true } = {}) {
+    assert.ok(Number.isFinite(result.tookMs) && result.tookMs >= 0, `${label}: numeric tookMs`);
+    assert.equal(JSON.parse(JSON.stringify(result)).tookMs, result.tookMs, `${label}: tookMs survives serialization`);
+    if (textTiming) {
+        const match = result.content[0].text.match(/\| took: (\d+\.\d)ms/);
+        assert.ok(match, `${label}: legacy text timing remains`);
+        assert.equal(match[1], result.tookMs.toFixed(1), `${label}: text and field share one measurement`);
+    }
+}
+
 async function run() {
     const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'nvdb-v2-e2e-'));
     const nvdbDir = path.join(tmpRoot, 'nvdb');
@@ -214,10 +224,33 @@ async function run() {
         assert.ok(Number.isFinite(timed.timing.rerankMs) && timed.timing.rerankMs >= 0, 'timing.rerankMs is finite when rerank runs');
         assert.ok(!JSON.stringify(timed).includes('timing'), 'JSON.stringify(results) omits timing');
         const vdbTimed = await vdb.vdb_search({ query: 'MD-Blocks Specification', collections: ['storage'] }, {});
-        assert.match(vdbTimed.content[0].text.split('\n')[0], /\| took: \d+\.\dms/, 'vdb.search mode line carries timing');
+        assert.match(vdbTimed.content[0].text, /^mode: layers=dense\+lexical/, 'vdb.search default is hybrid');
+        assertTookMs(vdbTimed, 'hybrid vdb.search');
         const storageTimed = await storage.storage_search({ query: 'MD-Blocks Specification', top_k: 3 }, {});
-        assert.match(storageTimed.content[0].text.split('\n')[0], /\| took: \d+\.\dms/, 'storage.search mode line carries timing');
-        console.log('✓ search timing exposed (non-enumerable) and rendered in vdb/storage replies');
+        assert.match(storageTimed.content[0].text, /^mode: layers=dense\+lexical/, 'storage.search default is hybrid');
+        assertTookMs(storageTimed, 'hybrid storage.search');
+
+        const lexicalVdb = await vdb.vdb_search({
+            query: 'MD-Blocks Specification', collections: ['storage'], search: { dense: false, rerank: false },
+        }, {});
+        assert.match(lexicalVdb.content[0].text, /^mode: layers=lexical(?:\+| )/, 'vdb.search lexical-only');
+        assertTookMs(lexicalVdb, 'lexical vdb.search');
+        const denseVdb = await vdb.vdb_search({
+            query: 'MD-Blocks Specification', collections: ['storage'], search: { lexical: false, rerank: false },
+        }, {});
+        assert.match(denseVdb.content[0].text, /^mode: layers=dense(?:\+| )/, 'vdb.search dense-only');
+        assertTookMs(denseVdb, 'dense vdb.search');
+        const lexicalStorage = await storage.storage_search({
+            query: 'MD-Blocks Specification', top_k: 3, search: { dense: false, rerank: false },
+        }, {});
+        assert.match(lexicalStorage.content[0].text, /^mode: layers=lexical(?:\+| )/, 'storage.search lexical-only');
+        assertTookMs(lexicalStorage, 'lexical storage.search');
+        const denseStorage = await storage.storage_search({
+            query: 'MD-Blocks Specification', top_k: 3, search: { lexical: false, rerank: false },
+        }, {});
+        assert.match(denseStorage.content[0].text, /^mode: layers=dense(?:\+| )/, 'storage.search dense-only');
+        assertTookMs(denseStorage, 'dense storage.search');
+        console.log('✓ search timing exposed (non-enumerable) and serialized in vdb/storage replies');
 
         // 5. Native 1-edit fuzzy typo ("AI Conciousness") — zero JS query-normalizer
         const typo = await vdb.searchDocuments({ query: 'AI Conciousness', top_k: 3 });
@@ -245,8 +278,16 @@ async function run() {
         // 8. Nonsense query rejected by Level-2 relevance floor (R1)
         const nonsense = await vdb.vdb_search({ query: 'zxqjvplkmn wqertyuiop', collections: ['storage'] }, {});
         assert.ok(nonsense.content[0].text.includes('No relevant'), `nonsense rejected: ${nonsense.content[0].text.slice(0, 120)}`);
-        assert.match(nonsense.content[0].text.split('\n')[0], /\| took: \d+\.\dms/, 'rejected vdb.search carries timing');
-        console.log('✓ Level-2 nonsense rejection');
+        assertTookMs(nonsense, 'rejected vdb.search');
+        const storageNonsense = await storage.storage_search({ query: 'zxqjvplkmn wqertyuiop', top_k: 3 }, {});
+        assert.ok(storageNonsense.content[0].text.includes('No relevant'), 'storage nonsense rejected');
+        assertTookMs(storageNonsense, 'rejected storage.search');
+        const empty = await vdb.vdb_search({
+            query: 'zxqjvplkmn wqertyuiop', collections: ['storage'], search: { dense: false, rerank: false },
+        }, {});
+        assert.ok(empty.content[0].text.includes('Found 0 match(es)'), 'lexical nonsense returns a true empty result');
+        assertTookMs(empty, 'empty vdb.search');
+        console.log('✓ Level-2 nonsense rejection and empty-result timing');
 
         // 9. Memory store -> recall -> update -> forget -> integrity_check
         await memory.memory_store(
@@ -262,9 +303,18 @@ async function run() {
 
         const memRecall = await memory.memory_recall({ query: 'Prototype Fund funding', limit: 3 }, { gateway: mockGateway });
         assert.ok(memRecall.content[0].text.includes('Prototype Fund'), `memory recall hit: ${memRecall.content[0].text}`);
-        assert.match(memRecall.content[0].text.split('\n')[0], /\| took: \d+\.\dms/, 'memory.recall mode line carries timing');
+        assert.match(memRecall.content[0].text, /^mode: layers=dense\+lexical/, 'memory.recall default is hybrid');
+        assertTookMs(memRecall, 'hybrid memory.recall');
+        for (const [lane, search] of [
+            ['lexical', { dense: false, rerank: false }],
+            ['dense', { lexical: false, rerank: false }],
+        ]) {
+            const response = await memory.memory_recall({ query: 'Prototype Fund funding', limit: 3, search }, { gateway: mockGateway });
+            assert.match(response.content[0].text, new RegExp(`^mode: layers=${lane}(?:\\+| )`), `memory.recall ${lane}-only`);
+            assertTookMs(response, `${lane} memory.recall`);
+        }
         const memMiss = await memory.memory_recall({ query: 'zxqjvplkmn wqertyuiop', limit: 3 }, { gateway: mockGateway });
-        assert.ok(memMiss.content[0].text.includes('took: '), 'memory no-hit/reject path carries timing');
+        assertTookMs(memMiss, 'no-hit/rejected memory.recall');
 
         const memCat = await memory.memory_recall({ query: 'web component', category: 'architecture', limit: 3 }, { gateway: mockGateway });
         assert.ok(memCat.content[0].text.includes('nui_wc2'), 'promoted category filter works');
@@ -274,9 +324,11 @@ async function run() {
         console.log('✓ memory store/recall/category/integrity_check clean');
 
         // 9b. memories adapter (dreaming's read path) + list via Rust POST /query
-        const iterDocs = await memInstance.memories.iter();
+        const memScope = await memInstance.forOwner(undefined);
+        assert.equal(memScope.owner, 'herrbasan', 'ownerless scope resolves to the default owner');
+        const iterDocs = await memScope.memories.iter();
         assert.equal(iterDocs.length, 2, `adapter iter() returns both memories (got ${iterDocs.length})`);
-        assert.equal(await memInstance.memories.count(), 2, 'adapter count() matches');
+        assert.equal(await memScope.memories.count(), 2, 'adapter count() matches');
         assert.ok(iterDocs.every(d => d._id.startsWith('mem_')), 'iter() excludes the _meta doc');
 
         const listNewest = await memory.memory_list({}, {});
@@ -312,7 +364,7 @@ async function run() {
 
         // 9d. forget removes the doc from ndb serve and the vector index
         await memory.memory_forget({ id: 2 }, {});
-        assert.equal((await memInstance.memories.count()), 1, 'count drops after forget');
+        assert.equal((await memScope.memories.count()), 1, 'count drops after forget');
         const forgotten = await memory.memory_get({ id: 2 }, {});
         assert.equal(forgotten.isError, true, 'forgotten memory no longer resolves');
         const memCheckAfterForget = await memory.memoryIntegrityCheck({ checkVectors: true });
@@ -431,6 +483,18 @@ async function run() {
             synced_seq: lineageD.last_seq,
         });
         console.log('✓ (d) same-epoch watermark ahead of last_seq fails loud');
+
+        // Timing remains serializable when recall degrades to nDB recency.
+        await memory.init({ config, gateway: mockGateway, agents: new Map() });
+        const fallback = await memory.memory_recall({ query: 'Prototype Fund funding', limit: 1 }, { gateway: mockGateway });
+        assert.ok(fallback.content[0].text.includes('Semantic search unavailable'), 'fallback retains its legacy text');
+        assertTookMs(fallback, 'no-VDB memory.recall fallback', { textTiming: false });
+        const fallbackEmpty = await memory.memory_recall(
+            { query: 'Prototype Fund funding', category: 'category-with-no-memories', limit: 1 },
+            { gateway: mockGateway }
+        );
+        assert.ok(fallbackEmpty.content[0].text.includes('No memories found'), 'empty fallback retains its legacy text');
+        assertTookMs(fallbackEmpty, 'empty no-VDB memory.recall fallback', { textTiming: false });
 
         await memory.shutdown();
         console.log('\nALL PHASE 4 E2E GATES PASSED.');

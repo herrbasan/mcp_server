@@ -83,7 +83,30 @@ Memory document shape (nDB, prefix `mem_`):
 
 IDs are monotonic (allocated from a `_meta` document's `nextId`) — **ID order
 is time order**. `data` is optional extended content, visible only via
-`memory.get` and hidden from listings.
+`memory.get` and hidden from listings. Concurrent stores serialize allocation
+and insertion through the memory agent's write queue.
+
+### Historical duplicate-ID repair (#94)
+
+`scripts/repair-memory-duplicate-ids.mjs` repairs duplicates left by the former
+non-atomic allocator. It is a dry-run by default and prints every
+`oldId → newId` mapping with the orphan's nDB `_id`:
+
+```powershell
+node scripts/repair-memory-duplicate-ids.mjs --url http://127.0.0.1:8323 --db memories
+node scripts/repair-memory-duplicate-ids.mjs --url http://127.0.0.1:8323 --db memories --apply --backup D:\MCP_Storage\backups\memory-id-repair-before.json
+```
+
+The backup path must name a new file. Apply writes and fsyncs the original
+`_meta` plus every affected orphan before any database write. For each duplicate
+group it preserves the earliest-timestamp row (`_id` breaks ties), allocates IDs
+strictly above both the highest existing public ID and `_meta.nextId`, advances
+and flushes the counter before patching orphans, then flushes again. An
+interrupted apply can be rerun with a new backup path; reserved IDs are never
+reused. Stop memory writers during apply, and run the normal memory index sync
+afterwards so nVDB receives the changed public IDs. The reusable implementation
+is `src/agents/memory/repair-duplicate-ids.js`; its real temporary-nDB gate is
+`node --test tests/memory-duplicate-repair.test.mjs`.
 
 ## Tools — memory agent
 
@@ -95,7 +118,7 @@ Exposed as `memory.store`, `memory.recall`, `memory.get`, `memory.forget`,
 | Tool | Args | Notes |
 |---|---|---|
 | `memory.store` | `description*`, `category?` (default `notes`), `confidence?` 0–1 (default 0.5, clamped), `data?` | Returns immediately — embedding runs detached. Visible to recall within seconds. Alias: `memory_remember`. |
-| `memory.recall` | `query*`, `limit?` (default 5), `category?`, `search?` | Hybrid search, see below. `search` selects layers for one request (same keys as `vdb.search`); the reply's first line names the mode that ran. |
+| `memory.recall` | `query*`, `limit?` (default 5), `category?`, `search?` | Hybrid search, see below. `search` selects layers for one request (same keys as `vdb.search`); connected replies name the mode on their first line. Every response, including empty/rejected and no-VDB fallback responses, carries top-level numeric `tookMs` for backend retrieval time (transport excluded). |
 | `memory.get` | `id*` | Full memory incl. `data` payload. `#123` and `"123"` both accepted. |
 | `memory.forget` | `id*` | Soft-delete in nDB (tombstone) + vector removed from nVDB + flush both. |
 | `memory.list` | `category?`, `limit?` (positive int), `sort?` `newest\|oldest`, `cursor?` | Filtering, sort and limit run in Rust (`POST /query`, filter `id: {$exists: true}` keeps out the `_meta` doc); without `limit` it pages 1000 at a time. Partial pages carry an opaque `next cursor` — pass it back as `cursor` (same category/sort) to page deeper; cursor paging is a v3 (RAM-first) nDB contract. Returns id+description+category only, never `data`. |
@@ -161,7 +184,9 @@ invalid selections throw rather than falling back. Full semantics:
 
 **Output**: the top `limit` entries (`[#id] [category] 87.3% (vec#1/lex#4)
 conf:0.9 [has data]`), plus an `--- also found ---` one-line tier for further
-hits whose rerank score is ≥ `SCORE_FLOOR` (0.35).
+hits whose rerank score is ≥ `SCORE_FLOOR` (0.35). Top-level `tookMs` is
+serialized on hit, empty, rejected, and no-VDB fallback responses; where the
+legacy `took:` text is present, both use the same backend-only measurement.
 
 The shared embed client (`src/embed-client.js`) guards every vector: non-finite
 or zero-norm vectors are rejected, and a byte-identical vector reused for a
@@ -204,10 +229,11 @@ If `data/dream_map.json` doesn't exist yet: guidance text pointing at
   `serendipity { enabled, wildcardBoost: 3, resurfaceThresholdCycles:
   5, resurfaceChance: 0.3, scoreJitter: 0.05, scoreFloor: 0.15, jitterCeiling:
   0.80, seed: null }`.
-- First run: forced, 10 s after init. Then every 15 min unforced (freshness
-  gate 30 min).
-- Files: `data/dream_map.json` (current), `data/dream_distillate.json`
-  (compression cache), `data/dream_maps/` (backups, keep last 5),
+- First run: forced, 10 s after init, for every mounted owner. Then every
+  15 min unforced per owner (freshness gate 30 min).
+- Files (default owner; another owner's files carry `_<owner>` on the stem):
+  `data/dream_map.json` (current), `data/dream_distillate.json`
+  (compression cache), `data/dream_maps/` (backups, keep last 5 per owner),
   `data/dream_raw_output*.json` (parse-failure debug dumps). The map is also
   served at `GET /memory/map.json`.
 
@@ -256,15 +282,52 @@ If `data/dream_map.json` doesn't exist yet: guidance text pointing at
 | Key | Default / value | Effect |
 |---|---|---|
 | `ndb.serviceUrl` | `http://127.0.0.1:8323` | `ndb serve` the memory store talks to. |
-| `ndb.dbs.memories` | `memories` | Mounted DB name holding memory documents. |
+| `ndb.dbs.memories` | `memories` | Mounted DB name holding the DEFAULT OWNER's memory documents. |
+| `agents.memory.defaultOwner` | `herrbasan` | The bank every call names when it carries no owner (VS Code, scripts, REST). |
 | `agents.memory.ndbUrl` | (unset) | Per-agent override of `ndb.serviceUrl` (tests). |
 | `agents.memory.dbName` | (unset) | Per-agent override of `ndb.dbs.memories` (tests). |
 | `agents.memory.maxMemoryChars` | 6000 | Embed input truncation. |
-| `agents.memory.syncIntervalMinutes` | 5 | Periodic `syncMemoryIndex()` catch-up for out-of-band `ndb` writes; `0` disables (init + write-through still run). |
-| `agents.dreaming.intervalMinutes` | 15 | Dream cadence. |
+| `agents.memory.syncIntervalMinutes` | 5 | Periodic `syncMemoryIndex()` catch-up for every mounted bank; `0` disables (init + write-through still run). |
+| `agents.dreaming.intervalMinutes` | 15 | Dream cadence, per owner. |
 | `agents.dreaming.contextBudget` | 800000 | Distill+dream token budget. |
 | `agents.dreaming.autoStart` | true | Schedule automatically. |
 | `agents.dreaming.serendipity.*` | see above | Wildcard/resurface/jitter knobs. |
+
+## Per-owner memory banks (multi-user)
+
+Memory is **one bank per owner**. The chat backend sends the logged-in
+username as `X-MCP-User` on its MCP connection (`/sse/compact` binds it to
+the session at connect; `/mcp/compact` and `POST /api/tools/call` read it per
+request); the server puts it on the tool-call `context.owner`. A connection
+without the header is `agents.memory.defaultOwner` — so every VS Code /
+script / REST client keeps writing the same store it always did.
+
+| Owner | nDB database | nVDB collection | dream map |
+|---|---|---|---|
+| default (`herrbasan`) | `memories` | `memory` | `data/dream_map.json` |
+| `<user>` | `memories_<user>` | `memory_<user>` | `data/dream_map_<user>.json` |
+
+- **No migration for the existing store**: the default owner keeps the
+  unprefixed names. A new owner's database + collection are CREATED on first
+  sight (`ndb serve` must run with `--dir <root>` so `createDb` works; the
+  mount is single-flight, two concurrent first calls create once).
+- Isolation is structural: each bank has its own `nextId` counter (ids restart
+  at #1 per owner), its own nVDB watermark/sync lock (one watermark per
+  collection — a shared collection would race), and its own dream pipeline
+  (`dream_*` tools resolve the owner from the same `context.owner`; pipelines
+  for different owners may run in parallel, one per owner at a time). The
+  distillate cache and backup rotation follow the map's stem.
+- `memory.*` tools take `context.owner` through `bankFor(context)`; the owner
+  name is normalized (trim, lowercase) and must match
+  `^[a-z0-9][a-z0-9_-]{0,63}$` — an invalid name throws, it is never silently
+  defaulted.
+- The agent's init handle exposes `owners()`, `resolveOwner(value)` and
+  `forOwner(owner) → { owner, mapPath, memories: { iter, get, count } }` for the
+  dreaming agent.
+- Storage is NOT scoped by this: `storage.*` / fileops remain shared, by
+  design (family-shared storage). Memory is the only per-user state today.
+- Tests: `node tests/memory-owners.test.mjs` (temp `ndb serve --dir`, real
+  agent). `docs/plan-multi-user-mcp.md` holds the parked broader design.
 
 ## Behaviors worth knowing
 

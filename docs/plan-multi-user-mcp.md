@@ -1,5 +1,26 @@
 # Multi-User MCP — Parked Project Note
 
+Status: PARTIALLY SHIPPED (2026-12-22) — the memory half landed, minimal
+version, by direction: no `machine` tier, no category migration (that layer
+is being replaced by n000b.org; "it doesn't have to be pretty, it just needs
+to give us what we need"). What shipped:
+
+- Identity at connection time: `X-MCP-User` header → `context.owner`
+  (server.js); no header = `agents.memory.defaultOwner` (`herrbasan`).
+- One memory bank per owner: `memories_<owner>` nDB db + `memory_<owner>`
+  nVDB collection + `dream_map_<owner>.json`; the default owner keeps the
+  unprefixed names, so the existing store is already his bank with zero
+  migration. Per-owner dream pipeline. See
+  `documentation/tools/memory.md` § Per-owner memory banks.
+- The chat backend sends the header; the chat system prompt is per user by
+  file (`Agents_Prime_Chat/<username>.md`).
+
+Still DEFERRED below: the `machine` bank split, storage scoping, git-backed
+shared storage, conflict management, SMB-immune versioning. Do not start
+those until Dave explicitly schedules a high-capacity session.
+
+Original note follows.
+
 Status: DEFERRED — do not start until Dave explicitly schedules a
 high-capacity session. Created 2026-09-22 after an initial design
 conversation. Everything below is provisional; nothing is implemented.

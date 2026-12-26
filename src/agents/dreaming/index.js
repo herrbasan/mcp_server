@@ -1,5 +1,5 @@
 import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync } from 'fs';
-import { join, dirname } from 'path';
+import { join, dirname, basename } from 'path';
 import { fileURLToPath } from 'url';
 import { getLogger } from '../../utils/logger.js';
 import { createProgressReporter } from '../../utils/progress-reporter.js';
@@ -9,17 +9,27 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const logger = getLogger();
 
 const DATA_DIR = join(__dirname, '..', '..', '..', 'data');
-const MAP_PATH = join(DATA_DIR, 'dream_map.json');
-const DISTILLATE_PATH = join(DATA_DIR, 'dream_distillate.json');
+// Per-owner artifacts. The memory agent names the default owner's map file
+// `dream_map.json` (unchanged) and every other owner's `dream_map_<owner>.json`;
+// the distillate cache and the backup rotation follow the same stem so two
+// owners never read each other's map or cache.
 const MAPS_DIR = join(DATA_DIR, 'dream_maps');
+
+function ownerPaths(mapPath) {
+    const base = basename(mapPath, '.json');
+    return {
+        mapPath,
+        distillatePath: join(DATA_DIR, `${base.replace(/^dream_map/, 'dream_distillate')}.json`),
+        backupPrefix: `${base}_`,
+    };
+}
 
 let gateway = null;
 let prompts = null;
 let memoryAgent = null;
 let agentConfig = {};
 let scheduler = null;
-let lastRunAt = null;
-let isRunning = false;
+const runningOwners = new Set();
 
 // Approximate token count (chars / 4 for English-heavy text)
 function tokenEstimate(text) {
@@ -140,15 +150,15 @@ function saveJson(path, data) {
 }
 
 // Rotate map backups (keep last 5)
-function rotateBackup() {
-    if (!existsSync(MAP_PATH)) return;
+function rotateBackup(paths) {
+    if (!existsSync(paths.mapPath)) return;
     mkdirSync(MAPS_DIR, { recursive: true });
     const ts = new Date().toISOString().replace(/[:.]/g, '-');
-    const backup = join(MAPS_DIR, `dream_map_${ts}.json`);
-    writeFileSync(backup, readFileSync(MAP_PATH));
-    // Prune to 5
+    const backup = join(MAPS_DIR, `${paths.backupPrefix}${ts}.json`);
+    writeFileSync(backup, readFileSync(paths.mapPath));
+    // Prune to 5 (per owner)
     const backups = readdirSync(MAPS_DIR)
-        .filter(f => f.startsWith('dream_map_') && f.endsWith('.json'))
+        .filter(f => f.startsWith(paths.backupPrefix) && f.endsWith('.json'))
         .sort();
     while (backups.length > 5) {
         const old = join(MAPS_DIR, backups.shift());
@@ -880,37 +890,41 @@ function applySerendipity(map, allMemories, previousMap, config) {
 
 // ─── Full Pipeline ───
 
-async function runPipeline(force = false, onProgress = null) {
-    if (isRunning) {
-        logger.info('[Dreaming] Pipeline already running, skipping', null, 'Dream');
+// One pipeline per owner at a time; different owners may dream in parallel.
+async function runPipeline(owner, force = false, onProgress = null) {
+    const tag = `Dream[${owner}]`;
+    if (runningOwners.has(owner)) {
+        logger.info(`[Dreaming] Pipeline already running for ${owner}, skipping`, null, tag);
         return { skipped: true, reason: 'already_running' };
     }
+    const scope = await memoryAgent.forOwner(owner);
+    const paths = ownerPaths(scope.mapPath);
 
     // Check freshness (skip if < 30min old unless forced)
-    const existingMap = loadJson(MAP_PATH, null);
+    const existingMap = loadJson(paths.mapPath, null);
     if (!force && existingMap?.meta?.generated_at) {
         const age = Date.now() - new Date(existingMap.meta.generated_at).getTime();
         if (age < 30 * 60 * 1000) {
-            logger.info('[Dreaming] Map is fresh (< 30min), skipping', null, 'Dream');
+            logger.info('[Dreaming] Map is fresh (< 30min), skipping', null, tag);
             return { skipped: true, reason: 'fresh', age_minutes: Math.round(age / 60000) };
         }
     }
 
     onProgress?.(5, 'Starting dream pipeline...');
 
-    isRunning = true;
+    runningOwners.add(owner);
     const startTime = Date.now();
 
     try {
         // Get memories from the memory agent (nDB-backed: async iter()).
-        const iterMemories = memoryAgent?.memories?.iter;
+        const iterMemories = scope.memories.iter;
         if (typeof iterMemories !== 'function') {
-            logger.warn('[Dreaming] Memory agent exposes no memories.iter() — dreaming disabled', null, 'Dream');
+            logger.warn('[Dreaming] Memory agent exposes no memories.iter() — dreaming disabled', null, tag);
             return { skipped: true, reason: 'memory_iter_unavailable' };
         }
         const allMemories = await iterMemories();
         if (!allMemories || allMemories.length === 0) {
-            logger.info('[Dreaming] No memories to dream on', null, 'Dream');
+            logger.info('[Dreaming] No memories to dream on', null, tag);
             return { skipped: true, reason: 'no_memories' };
         }
 
@@ -929,11 +943,11 @@ async function runPipeline(force = false, onProgress = null) {
             ? allMemories.filter(m => m.timestamp > lastDreamTime)
             : allMemories.slice(-50); // First run: last 50 as "recent"
 
-        logger.info(`[Dreaming] Starting pipeline: ${allMemories.length} total, ${recentMemories.length} recent`, null, 'Dream');
+        logger.info(`[Dreaming] Starting pipeline: ${allMemories.length} total, ${recentMemories.length} recent`, null, tag);
         onProgress?.(10, `Loaded ${allMemories.length} memories (${recentMemories.length} recent)`);
 
         // Phase 1: Distillation
-        const previousDistillate = loadJson(DISTILLATE_PATH, null);
+        const previousDistillate = loadJson(paths.distillatePath, null);
 
         // If nothing has changed since the last distillation AND there are no
         // new memories since the last dream, the existing map is still current.
@@ -945,7 +959,7 @@ async function runPipeline(force = false, onProgress = null) {
             Object.entries(snapshot).every(([id, ts]) => previousDistillate.meta.snapshot[id] === ts);
 
         if (recentMemories.length === 0 && snapshotUnchanged) {
-            logger.info('[Dreaming] No new memories and no memory changes since last dream; skipping regeneration', null, 'Dream');
+            logger.info('[Dreaming] No new memories and no memory changes since last dream; skipping regeneration', null, tag);
             return { skipped: true, reason: 'no_changes_since_last_dream' };
         }
 
@@ -953,7 +967,7 @@ async function runPipeline(force = false, onProgress = null) {
         onProgress?.(40, `Phase 1 complete: distilled ${distillateStats.distilled_chunks} chunks from ${distillateStats.total_memories} memories`);
 
         // Save distillate cache with snapshot of memory timestamps
-        saveJson(DISTILLATE_PATH, {
+        saveJson(paths.distillatePath, {
             meta: {
                 generated_at: new Date().toISOString(),
                 total_memories: distillateStats.total_memories,
@@ -977,7 +991,7 @@ async function runPipeline(force = false, onProgress = null) {
         onProgress?.(80, 'Phase 2b: Injecting serendipity...');
         const serendipityStats = applySerendipity(map, allMemories, existingMap, agentConfig.serendipity);
         if (serendipityStats.injected > 0 || serendipityStats.jittered > 0 || serendipityStats.floored > 0) {
-            logger.info(`[Dreaming] Serendipity: ${serendipityStats.floored} floored, +${serendipityStats.injected} wildcards (${serendipityStats.resurfaced} resurfaced), ${serendipityStats.jittered} jittered`, null, 'Dream');
+            logger.info(`[Dreaming] Serendipity: ${serendipityStats.floored} floored, +${serendipityStats.injected} wildcards (${serendipityStats.resurfaced} resurfaced), ${serendipityStats.jittered} jittered`, null, tag);
         }
 
         // Attach distillate stats
@@ -1002,7 +1016,7 @@ async function runPipeline(force = false, onProgress = null) {
         // between nodes to title state; the floor rebuilds them).
         const betweenStats = enforceBetween(map, allMemories);
         if (betweenStats.locked > 0) {
-            logger.info(`[Dreaming] Between: ${betweenStats.locked} nodes locked in reserved cluster, ${betweenStats.repaired} invariant repairs`, null, 'Dream');
+            logger.info(`[Dreaming] Between: ${betweenStats.locked} nodes locked in reserved cluster, ${betweenStats.repaired} invariant repairs`, null, tag);
         }
 
         // No dream-entry write (#66, revises spec decision #3): the gate could
@@ -1015,10 +1029,8 @@ async function runPipeline(force = false, onProgress = null) {
 
         // Phase 3: Save
         onProgress?.(92, 'Phase 3: Saving map...');
-        rotateBackup();
-        saveJson(MAP_PATH, map);
-
-        lastRunAt = new Date().toISOString();
+        rotateBackup(paths);
+        saveJson(paths.mapPath, map);
         const duration = ((Date.now() - startTime) / 1000).toFixed(1);
         onProgress?.(100, `Dream complete in ${duration}s: ${map.clusters?.length || 0} clusters, ${map.nodes?.length || 0} nodes`);
 
@@ -1037,26 +1049,31 @@ async function runPipeline(force = false, onProgress = null) {
             reflection: map.meta?.dreamer_reflection?.substring(0, 200)
         };
 
-        logger.info(`[Dreaming] Pipeline complete in ${duration}s: ${summary.clusters} clusters, ${summary.bridges} bridges, ${summary.nodes} nodes`, null, 'Dream');
+        logger.info(`[Dreaming] Pipeline complete in ${duration}s: ${summary.clusters} clusters, ${summary.bridges} bridges, ${summary.nodes} nodes`, null, tag);
         return summary;
 
     } catch (err) {
-        logger.error('[Dreaming] Pipeline failed', err, null, 'Dream');
+        logger.error('[Dreaming] Pipeline failed', err, null, tag);
         return { error: err.message };
     } finally {
-        isRunning = false;
+        runningOwners.delete(owner);
     }
 }
 
 // ─── Scheduler ───
+
+function scheduleRun(owner, force = false) {
+    runPipeline(owner, force).then(result => {
+        if (result?.skipped) logger.info(`[Dreaming] [${owner}] skipped: ${result.reason}`, null, 'Dream');
+    }).catch(err => logger.error(`[Dreaming] [${owner}] pipeline crashed`, err, null, 'Dream'));
+}
 
 function startScheduler(intervalMinutes) {
     if (scheduler) clearInterval(scheduler);
     const ms = (intervalMinutes || 60) * 60 * 1000;
     logger.info(`[Dreaming] Scheduler started: every ${intervalMinutes || 60} minutes`, null, 'Dream');
     scheduler = setInterval(() => {
-        logger.info('[Dreaming] Scheduled run triggered', null, 'Dream');
-        runPipeline(false);
+        for (const owner of memoryAgent.owners()) scheduleRun(owner, false);
     }, ms);
 }
 
@@ -1068,8 +1085,8 @@ export async function init(context) {
     agentConfig = context.config?.agents?.dreaming || {};
     memoryAgent = context.agents?.get('memory');
 
-    if (!memoryAgent) {
-        logger.warn('[Dreaming] Memory agent not available — dreaming disabled', null, 'Dream');
+    if (!memoryAgent || typeof memoryAgent.owners !== 'function' || typeof memoryAgent.forOwner !== 'function' || typeof memoryAgent.resolveOwner !== 'function') {
+    logger.warn('[Dreaming] Memory agent exposes no per-owner banks (owners/forOwner/resolveOwner) — dreaming disabled', null, 'Dream');
         return {};
     }
 
@@ -1078,8 +1095,8 @@ export async function init(context) {
 
     if (autoStart) {
         // Always run on startup
-        logger.info('[Dreaming] Running initial dream on startup', null, 'Dream');
-        setTimeout(() => runPipeline(true), 10000);
+        logger.info(`[Dreaming] Running initial dream on startup for ${memoryAgent.owners().join(', ')}`, null, 'Dream');
+        setTimeout(() => { for (const owner of memoryAgent.owners()) scheduleRun(owner, true); }, 10000);
         startScheduler(config.intervalMinutes || 60);
     }
 
@@ -1092,10 +1109,18 @@ export async function shutdown() {
 
 // ─── Tool Handlers ───
 
+// Resolves the calling owner through the memory agent, which owns the
+// normalization and the default for calls that carry none. A memory.store
+// with the same (absent) owner lands in that same bank.
+async function dreamOwner(context) {
+    return memoryAgent.resolveOwner(context?.owner);
+}
+
 export async function dream_generate(args, context) {
     const { force = false } = args;
+    const owner = await dreamOwner(context);
     const pr = createProgressReporter(context?.progress);
-    const result = await runPipeline(force, (msg, pct) => pr.set(msg, pct));
+    const result = await runPipeline(owner, force, (msg, pct) => pr.set(msg, pct));
 
     if (result.skipped) {
         pr.done(`Dream skipped: ${result.reason}`);
@@ -1135,8 +1160,11 @@ export async function dream_generate(args, context) {
 }
 
 export async function dream_status(args, context) {
-    const map = loadJson(MAP_PATH, null);
-    const distillate = loadJson(DISTILLATE_PATH, null);
+    const owner = await dreamOwner(context);
+    const scope = await memoryAgent.forOwner(owner);
+    const paths = ownerPaths(scope.mapPath);
+    const map = loadJson(paths.mapPath, null);
+    const distillate = loadJson(paths.distillatePath, null);
     const config = context.config?.agents?.dreaming || {};
 
     const lines = ['Dreaming System Status', ''];
@@ -1157,14 +1185,12 @@ export async function dream_status(args, context) {
         lines.push('Distillate: not yet cached');
     }
 
-    lines.push(`Pipeline: ${isRunning ? 'RUNNING' : 'idle'}`);
-    lines.push(`Last run: ${lastRunAt || 'never'}`);
+    lines.push(`Owner: ${owner}`);
+    lines.push(`Pipeline: ${runningOwners.has(owner) ? 'RUNNING' : 'idle'}`);
     lines.push(`Interval: ${config.intervalMinutes || 60} minutes`);
     lines.push(`Context budget: ${(config.contextBudget || 800000).toLocaleString()} tokens`);
 
-    const memCount = typeof memoryAgent?.memories?.count === 'function'
-        ? await memoryAgent.memories.count()
-        : 0;
+    const memCount = await scope.memories.count();
     lines.push(`Memory bank: ${memCount} memories`);
 
     return { content: [{ type: 'text', text: lines.join('\n') }] };
@@ -1172,7 +1198,8 @@ export async function dream_status(args, context) {
 
 export async function dream_inject(args, context) {
     const { format = 'prompt' } = args;
-    const map = loadJson(MAP_PATH, null);
+    const owner = await dreamOwner(context);
+    const map = loadJson(ownerPaths((await memoryAgent.forOwner(owner)).mapPath).mapPath, null);
 
     if (!map) {
         return { content: [{ type: 'text', text: 'No dream map available. Run dream_generate first.' }] };

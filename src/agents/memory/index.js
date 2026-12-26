@@ -6,7 +6,7 @@ import { createNdbClient, NdbError } from '../../lib/ndb-client.js';
 import { requireFields, requireId } from '../../utils/require-fields.js';
 import { createProgressReporter } from '../../utils/progress-reporter.js';
 import { resolveSearchOptions, describeSearchOptions } from '../vdb/search-options.js';
-import { formatSearchTiming } from '../vdb/index.js';
+import { serializeSearchTiming, buildCollectionConfig } from '../vdb/index.js';
 import { formatRelevance } from '../vdb/relevance.js';
 import { documentHashes } from '../vdb/v2-hash.js';
 
@@ -22,10 +22,13 @@ const DEFAULT_SYNC_INTERVAL_MINUTES = 5;
 
 // ── State ────────────────────────────────────────────────────────────
 
-let DB = null;            // ndb serve DB handle (authoritative store)
+// Per-owner memory bank. The default owner keeps the unprefixed names
+// (`memories` / `memory` / `dream_map.json`), so an existing install
+// migrates by doing nothing; every other owner gets `<name>_<owner>`.
+const banks = new Map(); // owner -> Bank
+let NDB_CLIENT = null;   // ndb serve client (shared; db handles are per bank)
 let NDB_URL = null;       // service URL this agent is bound to (for error messages)
-let DB_NAME = null;       // mounted database name
-let MEM_META_ID = null;   // _meta doc id in the memories DB
+let DEFAULT_OWNER = null;   // owner for calls that carry none
 let VDB_AGENT = null;     // VDB agent instance (owns nvdb serve HTTP client)
 let VDB_CLIENT = null;    // nvdb serve HTTP client
 let GATEWAY = null;       // LLM Gateway client
@@ -39,6 +42,87 @@ let HYBRID = { enabled: true, adaptive: true, rrfK: 20, candidateK: 200, lexical
 let RERANK = { enabled: true, shortlist: 12, weight: 0.6 };
 let RELEVANCE_FLOOR = 0.05;
 let SYNC_TIMER = null;
+
+const OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+function ownerName(value) {
+    if (typeof value !== 'string') return null;
+    const owner = value.trim().toLowerCase();
+    return OWNER_RE.test(owner) ? owner : null;
+}
+
+function normalizeOwner(value) {
+    if (value === undefined || value === null || value === '') return DEFAULT_OWNER;
+    if (typeof value !== 'string') throw new TypeError(`memory: owner must be a string (got ${typeof value})`);
+    const owner = ownerName(value);
+    if (owner === null) throw new Error(`memory: owner "${value}" must match ${OWNER_RE}`);
+    return owner;
+}
+const normalizeOwnerValue = ownerName;
+
+function bankNames(owner) {
+    if (owner === DEFAULT_OWNER) return { dbName: CONFIG.dbName, collection: 'memory', mapFile: 'dream_map.json' };
+    return { dbName: `${CONFIG.dbName}_${owner}`, collection: `memory_${owner}`, mapFile: `dream_map_${owner}.json` };
+}
+
+// First sight of an owner creates its nDB database + nVDB collection; two
+// concurrent first calls must not both create, so the mount is single-flight.
+const mounting = new Map(); // owner -> Promise<Bank>
+
+async function mountBank(owner) {
+    const existing = banks.get(owner);
+    if (existing) return existing;
+    let pending = mounting.get(owner);
+    if (!pending) {
+        pending = createBank(owner).then(bank => {
+            banks.set(owner, bank);
+            mounting.delete(owner);
+            return bank;
+        }, err => {
+            mounting.delete(owner);
+            throw err;
+        });
+        mounting.set(owner, pending);
+    }
+    return pending;
+}
+
+async function createBank(owner) {
+    const { dbName, collection, mapFile } = bankNames(owner);
+    const health = await NDB_CLIENT.health();
+    const mounted = health.dbs || [];
+    if (!mounted.includes(dbName)) {
+        await NDB_CLIENT.createDb(dbName);
+        if (VDB_CLIENT) await VDB_CLIENT.createCollection(collection, buildCollectionConfig(collection));
+        logger.info(`[Memory] Created bank for owner "${owner}": ndb db "${dbName}"${VDB_CLIENT ? `, nvdb collection "${collection}"` : ''}`, null, 'Memory');
+    }
+    const db = NDB_CLIENT.db(dbName);
+    await db.createIndex('id');
+    await db.createIndex('category');
+    await db.createIndex('embedStatus');
+    const bank = { owner, dbName, collection, mapFile, db, metaId: null, writeQueue: Promise.resolve(), syncLock: Promise.resolve(), lastHealAt: 0 };
+    // Ensure the _meta doc exists before the first store.
+    try {
+        await getMetaDoc(bank);
+    } catch (err) {
+        const store = await db.stats();
+        if (store.documents !== 0) throw err;
+        const { id } = await db.insert({ nextId: 1 }, { prefix: '_meta' });
+        bank.metaId = id;
+        logger.info(`[Memory] Created _meta document ${id} in db "${dbName}"`, null, 'Memory');
+    }
+    return bank;
+}
+
+// The bank a tool call belongs to. Mounting is async (first sight of an
+// owner creates its database), so tools await this once at the top.
+function bankFor(context) {
+    return mountBank(normalizeOwner(context?.owner));
+}
+
+function mapPathFor(bank) {
+    return join(__dirname, '..', '..', '..', 'data', bank.mapFile);
+}
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
@@ -147,25 +231,25 @@ function resolveRecallOptions(search, query = null) {
     });
 }
 
-async function upsertAndAttachMemory(gateway, mem, { background = true } = {}) {
+async function upsertAndAttachMemory(bank, gateway, mem, { background = true } = {}) {
     if (!VDB_CLIENT) return;
     const maxChars = CONFIG.maxMemoryChars || 6000;
     const v2Doc = memoryToV2Doc(mem, { maxChars, principals: PRINCIPALS });
     const { content_hash } = documentHashes(v2Doc);
 
     // Upsert into nvdb serve immediately so lexical recall sees it at once.
-    await VDB_CLIENT.upsert('memory', [v2Doc], { commit: true });
+    await VDB_CLIENT.upsert(bank.collection, [v2Doc], { commit: true });
 
     // Detached embedding attach (compare-and-set by content_hash).
     embedText(gateway, mem.description, mem.data, maxChars, { background }).then(async vector => {
         try {
-            await VDB_CLIENT.attachVectors('memory', [{
+            await VDB_CLIENT.attachVectors(bank.collection, [{
                 id: mem._id,
                 content_hash,
                 model_version: MODEL_VERSION,
                 vector,
             }]);
-            await DB.patch(mem._id, [
+            await bank.db.patch(mem._id, [
                 { op: 'set', path: 'embedStatus', value: 'embedded' },
                 { op: 'set', path: 'embedError', value: null },
             ]);
@@ -178,7 +262,7 @@ async function upsertAndAttachMemory(gateway, mem, { background = true } = {}) {
         }
     }).catch(err => {
         logger.warn(`[Memory] embed of #${mem.id} failed: ${err.message || 'embed failed'} — left pending for self-heal`, null, 'Memory');
-        DB.patch(mem._id, [{ op: 'set', path: 'embedError', value: err.message || 'embed failed' }])
+        bank.db.patch(mem._id, [{ op: 'set', path: 'embedError', value: err.message || 'embed failed' }])
             .catch(patchErr => logger.warn(`[Memory] could not record embed error for #${mem.id}: ${patchErr.message}`, null, 'Memory'));
     });
 }
@@ -189,23 +273,21 @@ function isMemoryDocId(id) {
 
 // One sync at a time: init, live write-through and the periodic catch-up all
 // converge on the same watermark, and two concurrent drains would race it.
-let SYNC_LOCK = Promise.resolve();
-
-function withSyncLock(fn) {
-    const run = SYNC_LOCK.then(fn, fn);
-    SYNC_LOCK = run.then(() => {}, () => {});
+function withSyncLock(bank, fn) {
+    const run = bank.syncLock.then(fn, fn);
+    bank.syncLock = run.then(() => {}, () => {});
     return run;
 }
 
-async function readWatermark() {
-    const fp = await VDB_CLIENT.fingerprints('memory');
+async function readWatermark(bank) {
+    const fp = await VDB_CLIENT.fingerprints(bank.collection);
     return fp.watermark ?? null;
 }
 
 // A batch is deduplicated by `_id` keeping the highest-seq event, so a
 // replay (or an insert→patch→delete triple inside one batch) converges on the
 // final state instead of applying stale intermediate ones.
-async function applyChangeBatch(batch) {
+async function applyChangeBatch(bank, batch) {
     const latest = new Map();
     for (const change of batch.changes) {
         const prev = latest.get(change.id);
@@ -222,7 +304,7 @@ async function applyChangeBatch(batch) {
         if (change.kind === 'upsert') {
             if (!change.doc || change.doc._id !== change.id) {
                 skipped++;
-                logger.warn(`[Memory] Index sync skipping malformed upsert ${change.id} at seq ${change.seq}: event carries no matching doc`, null, 'Memory');
+                logger.warn(`[Memory] Index sync skipping malformed upsert ${change.id} at seq ${change.seq}: event carries no matching doc [${bank.owner}]`, null, 'Memory');
                 continue;
             }
             const doc = tryMemoryToV2Doc(change.doc, { maxChars, context: `Index sync seq ${change.seq}` });
@@ -232,13 +314,13 @@ async function applyChangeBatch(batch) {
             deletes.push(change.id);
         } else {
             skipped++;
-            logger.warn(`[Memory] Index sync skipping unknown change kind "${change.kind}" for ${change.id} at seq ${change.seq}`, null, 'Memory');
+            logger.warn(`[Memory] Index sync skipping unknown change kind "${change.kind}" for ${change.id} at seq ${change.seq} [${bank.owner}]`, null, 'Memory');
         }
     }
 
-    if (upserts.length > 0) await VDB_CLIENT.upsert('memory', upserts, { commit: false });
-    if (deletes.length > 0) await VDB_CLIENT.deleteIds('memory', deletes, { commit: false });
-    if (upserts.length > 0 || deletes.length > 0) await VDB_CLIENT.commit('memory');
+    if (upserts.length > 0) await VDB_CLIENT.upsert(bank.collection, upserts, { commit: false });
+    if (deletes.length > 0) await VDB_CLIENT.deleteIds(bank.collection, deletes, { commit: false });
+    if (upserts.length > 0 || deletes.length > 0) await VDB_CLIENT.commit(bank.collection);
 
     return { upserted: upserts.length, deleted: deletes.length, skipped };
 }
@@ -246,7 +328,7 @@ async function applyChangeBatch(batch) {
 // Drains the change feed from `cursor` to the journal head. Every batch is
 // committed to nvdb BEFORE the watermark advances past it, so a crash at any
 // point leaves a watermark that never overstates what the index holds.
-async function drainIncremental({ cursor, epoch }) {
+async function drainIncremental(bank, { cursor, epoch }) {
     let syncedSeq = cursor;
     let upserted = 0;
     let deleted = 0;
@@ -254,7 +336,7 @@ async function drainIncremental({ cursor, epoch }) {
     let batches = 0;
 
     for (;;) {
-        const batch = await DB.changes(syncedSeq, { limit: CHANGES_BATCH_SIZE });
+        const batch = await bank.db.changes(syncedSeq, { limit: CHANGES_BATCH_SIZE });
         if (batch.source_epoch_uuid !== epoch) {
             throw new Error(
                 `memory.syncMemoryIndex: source_epoch_uuid changed mid-drain (expected ${epoch}, got ${batch.source_epoch_uuid}) — ` +
@@ -265,7 +347,7 @@ async function drainIncremental({ cursor, epoch }) {
             throw new Error(`memory.syncMemoryIndex: change feed reported has_more at seq ${syncedSeq} without advancing (to_seq ${batch.to_seq})`);
         }
 
-        const applied = await applyChangeBatch(batch);
+        const applied = await applyChangeBatch(bank, batch);
         upserted += applied.upserted;
         deleted += applied.deleted;
         skipped += applied.skipped;
@@ -273,7 +355,7 @@ async function drainIncremental({ cursor, epoch }) {
 
         if (batch.to_seq > syncedSeq) {
             syncedSeq = batch.to_seq;
-            await VDB_CLIENT.setWatermark('memory', { source_epoch_uuid: batch.source_epoch_uuid, synced_seq: syncedSeq });
+            await VDB_CLIENT.setWatermark(bank.collection, { source_epoch_uuid: batch.source_epoch_uuid, synced_seq: syncedSeq });
         }
         if (!batch.has_more) break;
     }
@@ -283,8 +365,8 @@ async function drainIncremental({ cursor, epoch }) {
 
 // One frozen state, paged by `snapshot_id` so concurrent writes cannot make
 // the pages drift against each other.
-async function readPinnedSnapshot() {
-    const first = await DB.snapshot({ offset: 0, limit: SNAPSHOT_PAGE_SIZE });
+async function readPinnedSnapshot(bank) {
+    const first = await bank.db.snapshot({ offset: 0, limit: SNAPSHOT_PAGE_SIZE });
     const docs = [...first.docs];
     const { total, snapshot_id } = first;
 
@@ -292,7 +374,7 @@ async function readPinnedSnapshot() {
         if (!snapshot_id) {
             throw new Error(`memory.syncMemoryIndex: ndb reported ${total} documents but issued no snapshot_id to page with (the read would drift)`);
         }
-        const page = await DB.snapshot({ offset: docs.length, limit: SNAPSHOT_PAGE_SIZE, snapshotId: snapshot_id });
+        const page = await bank.db.snapshot({ offset: docs.length, limit: SNAPSHOT_PAGE_SIZE, snapshotId: snapshot_id });
         if (page.source_epoch_uuid !== first.source_epoch_uuid
             || page.watermark_seq !== first.watermark_seq
             || page.total !== total) {
@@ -313,12 +395,12 @@ async function readPinnedSnapshot() {
     return { source_epoch_uuid: first.source_epoch_uuid, watermark_seq: first.watermark_seq, docs };
 }
 
-async function rebuildIndex(reason) {
-    const snapshot = await readPinnedSnapshot();
+async function rebuildIndex(bank, reason) {
+    const snapshot = await readPinnedSnapshot(bank);
     const maxChars = CONFIG.maxMemoryChars || 6000;
     const live = snapshot.docs.filter(d => isMemoryDocId(d._id));
 
-    const fp = await VDB_CLIENT.fingerprints('memory');
+    const fp = await VDB_CLIENT.fingerprints(bank.collection);
     const existing = new Map();
     for (const entry of fp.entries || []) existing.set(entry.id, entry);
 
@@ -344,14 +426,14 @@ async function rebuildIndex(reason) {
     }
 
     for (let i = 0; i < pending.length; i += REBUILD_UPSERT_CHUNK) {
-        await VDB_CLIENT.upsert('memory', pending.slice(i, i + REBUILD_UPSERT_CHUNK), { commit: false });
+        await VDB_CLIENT.upsert(bank.collection, pending.slice(i, i + REBUILD_UPSERT_CHUNK), { commit: false });
     }
     for (let i = 0; i < stale.length; i += REBUILD_UPSERT_CHUNK) {
-        await VDB_CLIENT.deleteIds('memory', stale.slice(i, i + REBUILD_UPSERT_CHUNK), { commit: false });
+        await VDB_CLIENT.deleteIds(bank.collection, stale.slice(i, i + REBUILD_UPSERT_CHUNK), { commit: false });
     }
-    if (pending.length > 0 || stale.length > 0) await VDB_CLIENT.commit('memory');
+    if (pending.length > 0 || stale.length > 0) await VDB_CLIENT.commit(bank.collection);
 
-    await VDB_CLIENT.setWatermark('memory', {
+    await VDB_CLIENT.setWatermark(bank.collection, {
         source_epoch_uuid: snapshot.source_epoch_uuid,
         synced_seq: snapshot.watermark_seq,
     });
@@ -363,9 +445,9 @@ async function rebuildIndex(reason) {
     let deleted = stale.length;
     let catchUp = null;
 
-    const after = await DB.lineage();
+    const after = await bank.db.lineage();
     if (after.source_epoch_uuid === snapshot.source_epoch_uuid && after.last_seq > syncedSeq) {
-        catchUp = await drainIncremental({ cursor: syncedSeq, epoch: snapshot.source_epoch_uuid });
+        catchUp = await drainIncremental(bank, { cursor: syncedSeq, epoch: snapshot.source_epoch_uuid });
         syncedSeq = catchUp.syncedSeq;
         upserted += catchUp.upserted;
         deleted += catchUp.deleted;
@@ -385,9 +467,9 @@ async function rebuildIndex(reason) {
     };
 }
 
-async function runSync({ forceRebuild }) {
-    const lineage = await DB.lineage();
-    const watermark = await readWatermark();
+async function runSync(bank, { forceRebuild }) {
+    const lineage = await bank.db.lineage();
+    const watermark = await readWatermark(bank);
 
     // A same-epoch watermark past the journal head means the index claims a
     // history this journal never issued — a restored backup or a lost tail.
@@ -410,8 +492,8 @@ async function runSync({ forceRebuild }) {
     else if (watermark.degraded) reason = 'degraded';
 
     if (reason) {
-        logger.info(`[Memory] Index rebuild (${reason}) from pinned snapshot at seq ${lineage.last_seq}`, null, 'Memory');
-        return rebuildIndex(reason);
+        logger.info(`[Memory] Index rebuild (${reason}) from pinned snapshot at seq ${lineage.last_seq} [${bank.owner}]`, null, 'Memory');
+        return rebuildIndex(bank, reason);
     }
 
     if (watermark.synced_seq === lineage.last_seq) {
@@ -426,7 +508,7 @@ async function runSync({ forceRebuild }) {
     }
 
     try {
-        const drained = await drainIncremental({ cursor: watermark.synced_seq, epoch: lineage.source_epoch_uuid });
+        const drained = await drainIncremental(bank, { cursor: watermark.synced_seq, epoch: lineage.source_epoch_uuid });
         return {
             mode: 'incremental',
             sourceEpochUuid: lineage.source_epoch_uuid,
@@ -438,12 +520,12 @@ async function runSync({ forceRebuild }) {
         };
     } catch (err) {
         if (err instanceof NdbError && err.status === 409 && err.code === 'cursor_expired') {
-            logger.warn('[Memory] cursor_expired — falling back to pinned snapshot rebuild', null, 'Memory');
-            return rebuildIndex('cursor_expired');
+            logger.warn(`[Memory] cursor_expired — falling back to pinned snapshot rebuild [${bank.owner}]`, null, 'Memory');
+            return rebuildIndex(bank, 'cursor_expired');
         }
         if (err instanceof NdbError && err.status === 409 && err.code === 'cursor_ahead') {
-            logger.warn('[Memory] cursor_ahead — falling back to pinned snapshot rebuild', null, 'Memory');
-            return rebuildIndex('cursor_ahead');
+            logger.warn(`[Memory] cursor_ahead — falling back to pinned snapshot rebuild [${bank.owner}]`, null, 'Memory');
+            return rebuildIndex(bank, 'cursor_ahead');
         }
         throw err;
     }
@@ -461,16 +543,18 @@ async function runSync({ forceRebuild }) {
  *
  * @param {{ forceRebuild?: boolean }} [options]
  */
-export async function syncMemoryIndex({ forceRebuild = false } = {}) {
-    if (!DB || !VDB_CLIENT) {
+export async function syncMemoryIndex({ forceRebuild = false, owner } = {}) {
+    if (!NDB_CLIENT || !VDB_CLIENT) {
         throw new Error('memory.syncMemoryIndex: memory agent or VDB client not initialized');
     }
     if (typeof forceRebuild !== 'boolean') {
         throw new TypeError(`memory.syncMemoryIndex: forceRebuild must be a boolean (got ${typeof forceRebuild})`);
     }
-    return withSyncLock(() => runSync({ forceRebuild }));
+    const bank = await mountBank(normalizeOwner(owner));
+    return withSyncLock(bank, () => runSync(bank, { forceRebuild }));
 }
 
+/** Kept for callers that predate the change feed — now an alias. */
 /** Kept for callers that predate the change feed — now an alias. */
 export async function syncMemories() {
     return syncMemoryIndex();
@@ -480,9 +564,9 @@ export async function syncMemories() {
 // the watermark may advance by exactly one. Anything less obvious (a meta
 // counter patch, a concurrent writer, a background embed patch) is left to the
 // change feed, which catches up contiguously and never skips a seq.
-async function advanceWatermarkAfterWrite(writeSeq) {
+async function advanceWatermarkAfterWrite(bank, writeSeq) {
     if (!VDB_CLIENT) return;
-    const [lineage, watermark] = await Promise.all([DB.lineage(), readWatermark()]);
+    const [lineage, watermark] = await Promise.all([bank.db.lineage(), readWatermark(bank)]);
     if (watermark
         && watermark.source_epoch_uuid === lineage.source_epoch_uuid
         && watermark.synced_seq >= writeSeq) {
@@ -492,64 +576,65 @@ async function advanceWatermarkAfterWrite(writeSeq) {
         && !watermark.degraded
         && watermark.source_epoch_uuid === lineage.source_epoch_uuid
         && watermark.synced_seq + 1 === writeSeq) {
-        await VDB_CLIENT.setWatermark('memory', { source_epoch_uuid: watermark.source_epoch_uuid, synced_seq: writeSeq });
+        await VDB_CLIENT.setWatermark(bank.collection, { source_epoch_uuid: watermark.source_epoch_uuid, synced_seq: writeSeq });
         return;
     }
-    await syncMemoryIndex();
+    await withSyncLock(bank, () => runSync(bank, { forceRebuild: false }));
 }
 
-export async function memoryIntegrityCheck({ checkVectors = false } = {}) {
-    if (!VDB_CLIENT || !DB) throw new Error('memory.memoryIntegrityCheck: memory agent or VDB client not initialized');
+export async function memoryIntegrityCheck({ checkVectors = false, owner } = {}) {
+    if (!VDB_CLIENT) throw new Error('memory.memoryIntegrityCheck: VDB client not initialized');
+    const bank = await mountBank(normalizeOwner(owner));
     const maxChars = CONFIG.maxMemoryChars || 6000;
     const expected = [];
-    for (const mem of await iterMemoryDocs()) {
+    for (const mem of await iterMemoryDocs(bank)) {
         const doc = tryMemoryToV2Doc(mem, { maxChars, context: 'Integrity check' });
         if (!doc) continue;
         const { content_hash, envelope_hash } = documentHashes(doc);
         expected.push({ id: doc.id, content_hash, envelope_hash });
     }
-    return VDB_CLIENT.integrityCheck('memory', expected, { checkVectors });
+    return VDB_CLIENT.integrityCheck(bank.collection, expected, { checkVectors });
 }
 
 // Tool name prefix for validation errors — keeps messages consistent.
 const TOOL = 'memory';
 
 // Find the nDB _id for a memory by its integer id field (indexed `id`).
-async function findNdbIdByMemId(memId) {
-    const { results } = await DB.find('id', memId);
+async function findNdbIdByMemId(bank, memId) {
+    const { results } = await bank.db.find('id', memId);
     return results.length === 0 ? null : results[0]._id;
 }
 
 // Every live memory document (`mem_*`); the `_meta` doc is filtered out.
-async function iterMemoryDocs() {
-    const docs = await DB.allSnapshotDocs();
+async function iterMemoryDocs(bank) {
+    const docs = await bank.db.allSnapshotDocs();
     return docs.filter(d => typeof d._id === 'string' && d._id.startsWith('mem_'));
 }
 
 // Read the _meta document id (created on first run).
-async function getMetaDoc() {
-    if (MEM_META_ID) {
-        const doc = await DB.get(MEM_META_ID);
-        if (!doc) throw new Error(`memory _meta document ${MEM_META_ID} disappeared from db "${DB_NAME}"`);
+async function getMetaDoc(bank) {
+    if (bank.metaId) {
+        const doc = await bank.db.get(bank.metaId);
+        if (!doc) throw new Error(`memory _meta document ${bank.metaId} disappeared from db "${bank.dbName}"`);
         return doc;
     }
-    const { results } = await DB.query({
+    const { results } = await bank.db.query({
         filter: { id: { $exists: false } },
         fields: ['_id', 'nextId'],
         limit: 1000,
     });
     const meta = results.find(d => typeof d._id === 'string' && d._id.startsWith('_meta'));
-    if (!meta) throw new Error(`memory _meta document not found in db "${DB_NAME}"`);
-    MEM_META_ID = meta._id;
+    if (!meta) throw new Error(`memory _meta document not found in db "${bank.dbName}"`);
+    bank.metaId = meta._id;
     return meta;
 }
 
-async function incrementNextId() {
-    const meta = await getMetaDoc();
+async function incrementNextId(bank) {
+    const meta = await getMetaDoc(bank);
     if (typeof meta.nextId !== 'number') {
         throw new Error(`memory _meta document ${meta._id} has no numeric nextId (got ${JSON.stringify(meta.nextId)})`);
     }
-    await DB.patch(meta._id, [{ op: 'set', path: 'nextId', value: meta.nextId + 1 }]);
+    await bank.db.patch(meta._id, [{ op: 'set', path: 'nextId', value: meta.nextId + 1 }]);
     return meta.nextId;
 }
 
@@ -559,28 +644,18 @@ export async function init(context) {
     GATEWAY = context.gateway;
     CONFIG = context.config?.agents?.memory || {};
 
-    // Connect to `ndb serve` — the memories DB is mounted by the service.
-    NDB_URL = CONFIG.ndbUrl || context.config?.ndb?.serviceUrl;
-    DB_NAME = CONFIG.dbName || context.config?.ndb?.dbs?.memories;
+    CONFIG.dbName = CONFIG.dbName || context.config?.ndb?.dbs?.memories;
+    NDB_URL = CONFIG.ndbUrl || context.config?.ndb.serviceUrl;
     if (!NDB_URL) throw new Error('memory.init: no ndb service URL — set config.ndb.serviceUrl (agents.memory.ndbUrl overrides)');
-    if (!DB_NAME) throw new Error('memory.init: no memories database name — set config.ndb.dbs.memories (agents.memory.dbName overrides)');
+    if (!CONFIG.dbName) throw new Error('memory.init: no memories database name — set config.ndb.dbs.memories (agents.memory.dbName overrides)');
+    // The owner of every call that names none (VS Code, scripts, REST). The
+    // existing store becomes this owner's bank untouched.
+    DEFAULT_OWNER = normalizeOwnerValue(CONFIG.defaultOwner ?? 'herrbasan');
+    if (DEFAULT_OWNER === null) throw new Error('memory.init: agents.memory.defaultOwner must be a non-empty owner name');
 
-    const client = createNdbClient(NDB_URL);
-    const health = await client.health();
+    NDB_CLIENT = createNdbClient(NDB_URL);
+    const health = await NDB_CLIENT.health();
     if (!health?.ok) throw new Error(`memory.init: ndb serve at ${NDB_URL} reported unhealthy: ${JSON.stringify(health)}`);
-    const mounted = health.dbs || [];
-    if (!mounted.includes(DB_NAME)) {
-        throw new Error(
-            `memory.init: database "${DB_NAME}" is not mounted in ndb serve at ${NDB_URL} ` +
-            `(mounted: ${mounted.length ? mounted.join(', ') : 'none'}) — start the service with that DB`
-        );
-    }
-    DB = client.db(DB_NAME);
-
-    // Idempotent in nDB: `created` reports whether the index was new.
-    await DB.createIndex('id');
-    await DB.createIndex('category');
-    await DB.createIndex('embedStatus');
 
     // Get the VDB agent (owns the nvdb serve HTTP client)
     VDB_AGENT = context.agents?.get('vdb');
@@ -607,19 +682,10 @@ export async function init(context) {
         logger.warn('[Memory] VDB agent not available — recall will degrade to recency', null, 'Memory');
     }
 
-    // Ensure the _meta doc exists before the first store.
-    try {
-        await getMetaDoc();
-    } catch (err) {
-        const store = await DB.stats();
-        if (store.documents !== 0) throw err;
-        const { id } = await DB.insert({ nextId: 1 }, { prefix: '_meta' });
-        MEM_META_ID = id;
-        logger.info(`[Memory] Created _meta document ${id} in db "${DB_NAME}"`, null, 'Memory');
-    }
+    const defaultBank = await mountBank(DEFAULT_OWNER);
 
-    const memCount = (await DB.query({ filter: { id: { $exists: true } }, limit: 1 })).total;
-    logger.info(`[Memory] Initialized: ${memCount} memories in ndb serve db "${DB_NAME}" at ${NDB_URL}`, null, 'Memory');
+    const memCount = (await defaultBank.db.query({ filter: { id: { $exists: true } }, limit: 1 })).total;
+    logger.info(`[Memory] Initialized: ${memCount} memories in ndb serve db "${defaultBank.dbName}" at ${NDB_URL} (default owner: ${DEFAULT_OWNER})`, null, 'Memory');
 
     // Out-of-band ndb writes (restores, other clients, a dreaming-side patch)
     // never pass through the write-through path — a light catch-up keeps the
@@ -635,9 +701,11 @@ export async function init(context) {
         }
         if (minutes > 0) {
             SYNC_TIMER = setInterval(() => {
-                syncMemoryIndex().catch(err => {
-                    logger.error(`[Memory] Periodic index sync failed: ${err.message}`, null, 'Memory');
-                });
+                for (const bank of banks.values()) {
+                    syncMemoryIndex({ owner: bank.owner }).catch(err => {
+                        logger.error(`[Memory] Periodic index sync failed [${bank.owner}]: ${err.message}`, null, 'Memory');
+                    });
+                }
             }, minutes * 60_000);
             if (typeof SYNC_TIMER.unref === 'function') SYNC_TIMER.unref();
         }
@@ -645,13 +713,43 @@ export async function init(context) {
 
     return {
         // Dreaming agent compatibility: async iter() over every memory doc.
-        memories: {
-            iter: () => iterMemoryDocs(),
-            get: async (memId) => {
-                const ndbId = await findNdbIdByMemId(memId);
-                return ndbId ? await DB.get(ndbId) : null;
-            },
-            count: async () => (await DB.query({ filter: { id: { $exists: true } }, limit: 1 })).total,
+        owners: () => [...banks.keys()],
+        defaultOwner: () => DEFAULT_OWNER,
+        resolveOwner: (value) => normalizeOwner(value),
+        forOwner: async (owner) => {
+            const bank = await mountBank(normalizeOwner(owner));
+            return {
+                owner: bank.owner,
+                mapPath: mapPathFor(bank),
+                memories: {
+                    iter: () => iterMemoryDocs(bank),
+                    get: async (memId) => {
+                        const ndbId = await findNdbIdByMemId(bank, memId);
+                        return ndbId ? await bank.db.get(ndbId) : null;
+                    },
+                    count: async () => (await bank.db.query({ filter: { id: { $exists: true } }, limit: 1 })).total,
+                    pendingEmbedCount: async () => (await findPendingMemories(bank)).length,
+                    recent: async ({ limit = 10, category = null, excludeCategory = null } = {}) => {
+                        const filter = category
+                            ? { id: { $exists: true }, category: { $eq: category } }
+                            : { id: { $exists: true } };
+                        const fields = ['_id', 'id', 'category', 'confidence', 'description', 'timestamp'];
+                        const fetchLimit = excludeCategory ? Math.min(limit * 3 + 10, MEMORY_PAGE_SIZE) : limit;
+                        const page = await bank.db.query({
+                            filter,
+                            sort: { field: 'id', dir: 'desc' },
+                            offset: 0,
+                            limit: fetchLimit,
+                            fields,
+                        });
+                        const items = excludeCategory
+                            ? page.results.filter(m => m.category !== excludeCategory).slice(0, limit)
+                            : page.results;
+                        return { total: page.total, items };
+                    },
+                    recall: (args, ctx = {}) => memory_recall(args, { gateway: GATEWAY, ...ctx, owner: bank.owner }),
+                },
+            };
         },
         syncMemoryIndex,
         syncMemories,
@@ -664,7 +762,7 @@ export async function shutdown() {
         clearInterval(SYNC_TIMER);
         SYNC_TIMER = null;
     }
-    if (DB) await DB.flush();
+    for (const bank of banks.values()) await bank.db.flush();
 }
 
 // ── Tool: memory_store ───────────────────────────────────────────────
@@ -673,30 +771,39 @@ export async function memory_store(args, context) {
     const { gateway } = context;
     requireFields(args, ['description'], `${TOOL}.store`);
     const description = requireDescription(args.description ?? args.text, `${TOOL}.store`);
+    const bank = await bankFor(context);
     const category = args.category || 'notes';
     const confidence = args.confidence ?? 0.5;
     const { data } = args;
     const now = new Date().toISOString();
 
-    const memId = await incrementNextId();
-    const doc = {
-        id: memId,
-        description,
-        category,
-        confidence: Math.max(0, Math.min(1, confidence)),
-        timestamp: now,
-        embedStatus: 'pending'
-    };
-    if (data) doc.data = data;
+    // nextId is a read/patch counter, so parallel handlers must not interleave
+    // allocation and insertion or they can persist different docs with one public id.
+    const write = bank.writeQueue.then(async () => {
+        const memId = await incrementNextId(bank);
+        const doc = {
+            id: memId,
+            description,
+            category,
+            confidence: Math.max(0, Math.min(1, confidence)),
+            timestamp: now,
+            embedStatus: 'pending'
+        };
+        if (data) doc.data = data;
 
-    const { id: ndbId, seq: writeSeq } = await DB.insert(doc, { prefix: 'mem' });
-    await DB.flush();
+        const { id: ndbId, seq: writeSeq } = await bank.db.insert(doc, { prefix: 'mem' });
+        return { memId, doc, ndbId, writeSeq };
+    });
+    // A rejected write must reject its caller without poisoning later stores.
+    bank.writeQueue = write.then(() => undefined, () => undefined);
+    const { memId, doc, ndbId, writeSeq } = await write;
+    await bank.db.flush();
 
     const storedDoc = { _id: ndbId, ...doc };
-    await upsertAndAttachMemory(gateway, storedDoc, { background: true });
-    await advanceWatermarkAfterWrite(writeSeq);
+    await upsertAndAttachMemory(bank, gateway, storedDoc, { background: true });
+    await advanceWatermarkAfterWrite(bank, writeSeq);
 
-    const totalCount = (await DB.query({ filter: { id: { $exists: true } }, limit: 1 })).total;
+    const totalCount = (await bank.db.query({ filter: { id: { $exists: true } }, limit: 1 })).total;
 
     return {
         content: [{ type: 'text', text: `✓ #${memId} [${category}] stored (${totalCount} memories total). Indexed in nvdb serve; embedding runs in background.` }]
@@ -739,9 +846,11 @@ function formatRecall(ranked, limit) {
 }
 
 export async function memory_recall(args, context) {
+    const bank = await bankFor(context);
     const { gateway, progress } = context;
     const { query, limit = 5, category, search = null } = args;
     const pr = createProgressReporter(progress);
+    const t0 = performance.now();
     const options = resolveRecallOptions(search, query);
     const mode = describeSearchOptions(options);
 
@@ -749,7 +858,7 @@ export async function memory_recall(args, context) {
     const safeQuery = query.length > maxChars ? query.slice(0, maxChars) : query;
 
     if (!VDB_CLIENT) {
-        const fallback = await DB.query({
+        const fallback = await bank.db.query({
             filter: category
                 ? { id: { $exists: true }, category: { $eq: category } }
                 : { id: { $exists: true } },
@@ -757,9 +866,13 @@ export async function memory_recall(args, context) {
             limit,
         });
         const recent = fallback.results;
+        const tookMs = serializeSearchTiming({ totalMs: performance.now() - t0 }).tookMs;
         pr.done('Search complete');
         if (!recent.length) {
-            return { content: [{ type: 'text', text: 'No memories found. This topic is new — consider storing insights with memory_store as you learn.' }] };
+            return {
+                content: [{ type: 'text', text: 'No memories found. This topic is new — consider storing insights with memory_store as you learn.' }],
+                tookMs
+            };
         }
         const results = recent.map(m => {
             const conf = m.confidence ?? 0.5;
@@ -767,14 +880,14 @@ export async function memory_recall(args, context) {
             return `[#${m.id}] [${m.category}] conf:${conf.toFixed(1)}${hasData}\n${m.description}`;
         }).join('\n\n');
         return {
-            content: [{ type: 'text', text: `⚠ Semantic search unavailable (nvdb serve not connected) — returning ${recent.length} most recent memories:\n\n${results}` }]
+            content: [{ type: 'text', text: `⚠ Semantic search unavailable (nvdb serve not connected) — returning ${recent.length} most recent memories:\n\n${results}` }],
+            tookMs
         };
     }
 
     let queryVector = null;
     let denseActive = options.dense;
     let embedNotice = '';
-    const t0 = performance.now();
     let embedMs = null;
     if (options.dense) {
         pr.set('Embedding query...', 20, true);
@@ -823,11 +936,11 @@ export async function memory_recall(args, context) {
     };
 
     const searchStart = performance.now();
-    const res = await VDB_CLIENT.hybridSearch('memory', hybridQuery);
+    const res = await VDB_CLIENT.hybridSearch(bank.collection, hybridQuery);
     const searchMs = Number.isFinite(res.took_ms) ? res.took_ms : performance.now() - searchStart;
     const rawHits = res.hits || [];
     let rerankMs = null;
-    const timingLine = () => formatSearchTiming({ totalMs: performance.now() - t0, embedMs, searchMs, rerankMs });
+    const currentTiming = () => serializeSearchTiming({ totalMs: performance.now() - t0, embedMs, searchMs, rerankMs });
 
     // Hydrate from the authoritative store in ONE mget round-trip; drop
     // tombstoned/missing docs before Level-2.
@@ -835,7 +948,7 @@ export async function memory_recall(args, context) {
     const docsById = new Map();
     const textsById = {};
     const hitIds = [...new Set(rawHits.map(h => h.hit.id))];
-    const { docs: hitDocs } = await DB.mget(hitIds);
+    const { docs: hitDocs } = await bank.db.mget(hitIds);
     for (const h of rawHits) {
         const doc = hitDocs[h.hit.id];
         if (!doc || !doc._id?.startsWith('mem_')) continue;
@@ -846,15 +959,19 @@ export async function memory_recall(args, context) {
     }
 
     if (liveHits.length === 0) {
+        const timing = currentTiming();
         pr.done('Search complete');
-        return { content: [{ type: 'text', text: `mode: ${mode} | ${timingLine()}\n${embedNotice}No memories found. This topic is new — consider storing insights with memory_store as you learn.` }] };
+        return {
+            content: [{ type: 'text', text: `mode: ${mode} | ${timing.text}\n${embedNotice}No memories found. This topic is new — consider storing insights with memory_store as you learn.` }],
+            tookMs: timing.tookMs
+        };
     }
 
     let ranked = [];
     if (options.rerank) {
         pr.set('Reranking results...', 75);
         const rerankStart = performance.now();
-        const l2 = await VDB_CLIENT.level2('memory', {
+        const l2 = await VDB_CLIENT.level2(bank.collection, {
             query_text: safeQuery,
             principals: PRINCIPALS,
             hits: liveHits,
@@ -882,14 +999,16 @@ export async function memory_recall(args, context) {
             const lines = ranked.slice(0, 5).map((m, i) =>
                 `  ${i + 1}. [#${m.id}] [${m.category}] relevance ${formatRelevance(m.rerankScore)}`
             ).join('\n');
+            const timing = currentTiming();
             pr.done('No relevant memories');
             logger.info(`[Memory] rejected: best rerank ${best.toFixed(4)} < floor ${RELEVANCE_FLOOR} for "${safeQuery}"`, null, 'Memory');
             return {
                 content: [{
                     type: 'text',
-                    text: `mode: ${mode} | ${timingLine()}\n${embedNotice}No relevant memories: the best cross-encoder score is ${formatRelevance(best)}, below the ${(RELEVANCE_FLOOR * 100).toFixed(1)}% relevance floor.\n`
+                    text: `mode: ${mode} | ${timing.text}\n${embedNotice}No relevant memories: the best cross-encoder score is ${formatRelevance(best)}, below the ${(RELEVANCE_FLOOR * 100).toFixed(1)}% relevance floor.\n`
                         + `The candidates below are low-relevance evidence, not answers:\n${lines}`
-                }]
+                }],
+                tookMs: timing.tookMs
             };
         }
     } else {
@@ -907,23 +1026,26 @@ export async function memory_recall(args, context) {
         }
     }
 
+    const timing = currentTiming();
     pr.done('Search complete');
     return {
-        content: [{ type: 'text', text: `mode: ${mode} | ${timingLine()}\n${embedNotice}${formatRecall(ranked, limit)}` }]
+        content: [{ type: 'text', text: `mode: ${mode} | ${timing.text}\n${embedNotice}${formatRecall(ranked, limit)}` }],
+        tookMs: timing.tookMs
     };
 }
 
 // ── Tool: memory_get ─────────────────────────────────────────────────
 
 export async function memory_get(args, context) {
+    const bank = await bankFor(context);
     const id = requireId(args.id, 'id', `${TOOL}.get`);
-    const ndbId = await findNdbIdByMemId(id);
+    const ndbId = await findNdbIdByMemId(bank, id);
 
     if (!ndbId) {
         return { content: [{ type: 'text', text: `Memory #${id} not found` }], isError: true };
     }
 
-    const memory = await DB.get(ndbId);
+    const memory = await bank.db.get(ndbId);
     const conf = memory.confidence ?? 0.5;
     let result = `[#${memory.id}] [${memory.category}] conf:${conf.toFixed(1)}\n`;
     result += `Description: ${memory.description}\n`;
@@ -936,20 +1058,21 @@ export async function memory_get(args, context) {
 // ── Tool: memory_forget ──────────────────────────────────────────────
 
 export async function memory_forget(args, context) {
+    const bank = await bankFor(context);
     const id = requireId(args.id, 'id', `${TOOL}.forget`);
-    const ndbId = await findNdbIdByMemId(id);
+    const ndbId = await findNdbIdByMemId(bank, id);
 
     if (!ndbId) {
         return { content: [{ type: 'text', text: `Memory #${id} not found` }], isError: true };
     }
 
-    const { seq: deleteSeq } = await DB.delete(ndbId);
-    await DB.flush();
+    const { seq: deleteSeq } = await bank.db.delete(ndbId);
+    await bank.db.flush();
 
     // Also remove from nvdb serve
     if (VDB_CLIENT) {
-        await VDB_CLIENT.deleteIds('memory', [ndbId], { commit: true });
-        await advanceWatermarkAfterWrite(deleteSeq);
+        await VDB_CLIENT.deleteIds(bank.collection, [ndbId], { commit: true });
+        await advanceWatermarkAfterWrite(bank, deleteSeq);
     }
 
     return { content: [{ type: 'text', text: `✓ Forgot memory #${id}.` }] };
@@ -958,6 +1081,7 @@ export async function memory_forget(args, context) {
 // ── Tool: memory_list ────────────────────────────────────────────────
 
 export async function memory_list(args, context) {
+    const bank = await bankFor(context);
     const { category, limit, sort, cursor } = args;
 
     // Fail-fast arg validation
@@ -981,7 +1105,7 @@ export async function memory_list(args, context) {
     const sortSpec = { field: 'id', dir: order === 'oldest' ? 'asc' : 'desc' };
     const fields = ['_id', 'id', 'category', 'confidence', 'description', 'data'];
 
-    const page = await DB.query({ filter, sort: sortSpec, offset: 0, limit: limit ?? MEMORY_PAGE_SIZE, fields, cursor: cursor ?? null });
+    const page = await bank.db.query({ filter, sort: sortSpec, offset: 0, limit: limit ?? MEMORY_PAGE_SIZE, fields, cursor: cursor ?? null });
     const total = page.total;
     if (!total) {
         return { content: [{ type: 'text', text: 'No memories found. Memory is empty or no match for this category.' }] };
@@ -996,7 +1120,7 @@ export async function memory_list(args, context) {
     }
     if (!cursor) {
         while (limit === undefined && shown.length < total) {
-            const next = await DB.query({ filter, sort: sortSpec, offset: shown.length, limit: MEMORY_PAGE_SIZE, fields });
+            const next = await bank.db.query({ filter, sort: sortSpec, offset: shown.length, limit: MEMORY_PAGE_SIZE, fields });
             if (next.results.length === 0) {
                 throw new Error(`memory.list: query returned an empty page at offset ${shown.length} of ${total}`);
             }
@@ -1033,13 +1157,14 @@ export async function memory_update(args, context) {
     const id = requireId(args.id, 'id', `${TOOL}.update`);
     const { description, category, confidence, data } = args;
     if (description !== undefined) requireDescription(description, `${TOOL}.update`);
+    const bank = await bankFor(context);
 
-    const ndbId = await findNdbIdByMemId(id);
+    const ndbId = await findNdbIdByMemId(bank, id);
     if (!ndbId) {
         return { content: [{ type: 'text', text: `Memory #${id} not found` }], isError: true };
     }
 
-    const memory = await DB.get(ndbId);
+    const memory = await bank.db.get(ndbId);
     if (!memory) {
         return { content: [{ type: 'text', text: `Memory #${id} not found` }], isError: true };
     }
@@ -1062,17 +1187,17 @@ export async function memory_update(args, context) {
     ops.push({ op: 'set', path: 'timestamp', value: new Date().toISOString() });
     if (textChanged) ops.push({ op: 'set', path: 'embedStatus', value: 'pending' });
 
-    const { doc: updated, seq: writeSeq } = await DB.patch(ndbId, ops);
-    await DB.flush();
+    const { doc: updated, seq: writeSeq } = await bank.db.patch(ndbId, ops);
+    await bank.db.flush();
     if (VDB_CLIENT && updated) {
         if (textChanged) {
-            await upsertAndAttachMemory(gateway, updated, { background: true });
+            await upsertAndAttachMemory(bank, gateway, updated, { background: true });
         } else {
             // Metadata/category-only edit: upsert keeps existing content_hash vector intact!
             const maxChars = CONFIG.maxMemoryChars || 6000;
-            await VDB_CLIENT.upsert('memory', [memoryToV2Doc(updated, { maxChars, principals: PRINCIPALS })], { commit: true });
+            await VDB_CLIENT.upsert(bank.collection, [memoryToV2Doc(updated, { maxChars, principals: PRINCIPALS })], { commit: true });
         }
-        await advanceWatermarkAfterWrite(writeSeq);
+        await advanceWatermarkAfterWrite(bank, writeSeq);
     }
 
     return {
@@ -1082,19 +1207,17 @@ export async function memory_update(args, context) {
 
 // ── Self-heal: re-embed memories missing vectors in nvdb serve ───────
 
-let lastHealAt = 0;
-
-async function findPendingMemories() {
-    const { results } = await DB.find('embedStatus', 'pending');
+async function findPendingMemories(bank) {
+    const { results } = await bank.db.find('embedStatus', 'pending');
     return results.filter(d => typeof d._id === 'string' && d._id.startsWith('mem_'));
 }
 
-async function memoryEmbedHeal(context, batchLimit = 10, onProgress = null) {
+async function memoryEmbedHeal(bank, context, batchLimit = 10, onProgress = null) {
     const { gateway } = context;
     if (!gateway) return { healed: 0, remaining: 0, skipped: 'no gateway' };
     if (!VDB_CLIENT) return { healed: 0, remaining: 0, skipped: 'no nvdb serve client' };
 
-    const pendingRes = await VDB_CLIENT.pendingEmbeddings('memory', batchLimit);
+    const pendingRes = await VDB_CLIENT.pendingEmbeddings(bank.collection, batchLimit);
     const pending = pendingRes.pending || [];
     if (pending.length === 0) return { healed: 0, remaining: 0 };
 
@@ -1102,17 +1225,17 @@ async function memoryEmbedHeal(context, batchLimit = 10, onProgress = null) {
     let healed = 0;
     for (let i = 0; i < pending.length; i++) {
         const item = pending[i];
-        const m = await DB.get(item.id);
+        const m = await bank.db.get(item.id);
         if (!m || !m._id?.startsWith('mem_')) continue;
         try {
             const vector = await embedText(gateway, m.description, m.data, maxChars, { background: true });
-            await VDB_CLIENT.attachVectors('memory', [{
+            await VDB_CLIENT.attachVectors(bank.collection, [{
                 id: item.id,
                 content_hash: item.content_hash,
                 model_version: MODEL_VERSION,
                 vector,
             }]);
-            await DB.patch(m._id, [
+            await bank.db.patch(m._id, [
                 { op: 'set', path: 'embedStatus', value: 'embedded' },
                 { op: 'set', path: 'embedError', value: null },
             ]);
@@ -1123,19 +1246,20 @@ async function memoryEmbedHeal(context, batchLimit = 10, onProgress = null) {
                 continue;
             }
             logger.warn(`[Memory] heal of #${m.id} failed: ${err.message || 'embed failed'} — left pending`, null, 'Memory');
-            await DB.patch(m._id, [{ op: 'set', path: 'embedError', value: err.message || 'embed failed' }]);
+            await bank.db.patch(m._id, [{ op: 'set', path: 'embedError', value: err.message || 'embed failed' }]);
             break;
         }
         if (onProgress) onProgress(i + 1, pending.length, `Re-embedding memory #${m.id} (${i + 1}/${pending.length})`);
     }
-    if (healed > 0) await DB.flush();
-    const after = await VDB_CLIENT.pendingEmbeddings('memory', 1);
+    if (healed > 0) await bank.db.flush();
+    const after = await VDB_CLIENT.pendingEmbeddings(bank.collection, 1);
     return { healed, remaining: after.count > 0 ? pending.length - healed : 0 };
 }
 
 export async function memory_embed_heal(args, context) {
+    const bank = await bankFor(context);
     const pr = createProgressReporter(context?.progress);
-    const result = await memoryEmbedHeal(context, args?.batchLimit || 50, (done, total, msg) => pr.step(done, total, msg));
+    const result = await memoryEmbedHeal(bank, context, args?.batchLimit || 50, (done, total, msg) => pr.step(done, total, msg));
     pr.done(`Embed heal finished: ${result.healed} re-embedded, ${result.remaining} still pending`);
     return {
         content: [{ type: 'text', text: `Embed heal: ${result.healed} re-embedded, ${result.remaining} still pending${result.skipped ? ` (${result.skipped})` : ''}.` }]
@@ -1172,15 +1296,16 @@ function truncate(s, max) {
 }
 
 export async function memory_overview(args, context) {
+    const bank = await bankFor(context);
     const { format = 'summary' } = args;
-    const mapPath = join(__dirname, '..', '..', '..', 'data', 'dream_map.json');
+    const mapPath = mapPathFor(bank);
 
     // Self-heal trigger: session start is the natural cadence. Fire in the
     // background (rate-limited to 1 pass/min, 10 embeddings per pass).
-    const pendingEmbedCount = (await findPendingMemories()).length;
-    if (pendingEmbedCount > 0 && Date.now() - lastHealAt > 60000) {
-        lastHealAt = Date.now();
-        memoryEmbedHeal(context, 10).catch(() => {});
+    const pendingEmbedCount = (await findPendingMemories(bank)).length;
+    if (pendingEmbedCount > 0 && Date.now() - bank.lastHealAt > 60000) {
+        bank.lastHealAt = Date.now();
+        memoryEmbedHeal(bank, context, 10).catch(() => {});
     }
 
     if (!existsSync(mapPath)) {
@@ -1189,7 +1314,7 @@ export async function memory_overview(args, context) {
 
     const map = JSON.parse(readFileSync(mapPath, 'utf-8'));
     const lines = [`[Your Knowledge — generated ${map.meta?.generated_at || 'unknown'}]`];
-    const memCount = (await DB.query({ filter: { id: { $exists: true } }, limit: 1 })).total;
+    const memCount = (await bank.db.query({ filter: { id: { $exists: true } }, limit: 1 })).total;
     const nodeCount = map.nodes?.length || 0;
 
     if (pendingEmbedCount > 0) {
@@ -1380,8 +1505,8 @@ export async function memory_overview(args, context) {
 // this"; these answer "what surrounds this". Node ids in the map ARE memory
 // ids; coverage ends at meta.coverage_cutoff (the dream runs every 15 min).
 
-function loadDreamMap() {
-    const mapPath = join(__dirname, '..', '..', '..', 'data', 'dream_map.json');
+function loadDreamMap(bank) {
+    const mapPath = mapPathFor(bank);
     if (!existsSync(mapPath)) {
         return { content: [{ type: 'text', text: 'No knowledge map available yet. It is generated automatically every 15 minutes, or run dream_generate to create one now.' }] };
     }
@@ -1403,12 +1528,13 @@ function validatePositiveInt(tool, name, value) {
 }
 
 export async function memory_links(args, context) {
+    const bank = await bankFor(context);
     const { id, limit } = args;
     requireId(id, 'id', 'memory.links');
     validatePositiveInt('memory.links', 'limit', limit);
     const cap = limit ?? 40;
 
-    const loaded = loadDreamMap();
+    const loaded = loadDreamMap(bank);
     if (loaded.content) return loaded;
     const map = loaded.map;
 
@@ -1470,6 +1596,7 @@ export async function memory_links(args, context) {
 }
 
 export async function memory_cluster(args, context) {
+    const bank = await bankFor(context);
     const { cluster, limit, offset, sort } = args;
     if (typeof cluster !== 'string' || !cluster.trim()) {
         throw new Error(`memory.cluster: cluster must be a cluster name or id (from memory.overview), got: ${cluster}`);
@@ -1482,7 +1609,7 @@ export async function memory_cluster(args, context) {
         throw new Error(`memory.cluster: sort must be "score", "newest" or "oldest", got: ${sort}`);
     }
 
-    const loaded = loadDreamMap();
+    const loaded = loadDreamMap(bank);
     if (loaded.content) return loaded;
     const map = loaded.map;
 

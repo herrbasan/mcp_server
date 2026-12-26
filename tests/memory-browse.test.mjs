@@ -101,6 +101,16 @@ section('#92 memory.list: cursor pagination (temp nDB, real agent init)');
         const capped = await list({ limit: 3 });
         ok(capped.includes('next cursor:') && idsIn(capped).length === 3, 'no cursor + limit: first page advertises cursor');
 
+        const concurrent = await Promise.all(Array.from({ length: 12 }, (_, i) =>
+            memoryAgent.memory_store({ description: `concurrent store ${i}`, category: 'concurrency' }, { gateway: null })
+        ));
+        const storedIds = concurrent.map(r => Number(r.content[0].text.match(/^✓ #(\d+)/)?.[1]));
+        ok(storedIds.every(Number.isInteger) && new Set(storedIds).size === 12,
+            '#94 parallel stores allocate twelve distinct ids', storedIds.join(','));
+        const fetched = await Promise.all(storedIds.map(id => memoryAgent.memory_get({ id }, {})));
+        ok(fetched.every((r, i) => r.isError !== true && r.content[0].text.includes(`concurrent store ${i}`)),
+            '#94 every concurrently stored document is addressable by its returned id');
+
         // Real past-end case: the final cursor after its document was deleted
         const lastDoc = (await seederDb.query({ filter: { id: { $eq: 1 } } })).results[0];
         await seederDb.delete(lastDoc._id);
