@@ -21,7 +21,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { PROFILES } from '../src/agents/usage-monitor/profiles.js';
-import { ANTHROPIC_ORG } from '../src/agents/usage-monitor/index.js';
+import { ANTHROPIC_ORG, readGeminiAccount } from '../src/agents/usage-monitor/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
@@ -41,9 +41,9 @@ const PROVIDERS = [
         name: 'gemini',
         url: 'https://aistudio.google.com/u/0/rate-limit',
         hint: `sign in as ${geminiAccount} — the account that owns the AI Studio project`,
-        async check({ account }) {
+        async check({ account, currentAccount }) {
             if (location.hostname !== 'aistudio.google.com') return { ok: false, note: `Google sign-in (${location.hostname})` };
-            const accounts = [...new Set(document.body.innerText.match(/[\w.+-]+@[\w.-]+\.\w+/g) || [])];
+            const accounts = [...new Set([...(document.body.innerText.match(/[\w.+-]+@[\w.-]+\.\w+/g) || []), ...(currentAccount ? [currentAccount] : [])])];
             if (!accounts.includes(account)) return { ok: false, note: `signed in as ${accounts.join(', ') || 'nobody'} — need ${account}` };
             const rows = document.querySelectorAll('table tbody tr').length;
             if (!rows) return { ok: false, note: `${account} signed in, rate-limit table not rendered yet` };
@@ -164,7 +164,8 @@ try {
             if (t.ok) continue;
             let state;
             try {
-                state = await t.page.evaluate(t.check, { account: geminiAccount, org: ANTHROPIC_ORG });
+                const currentAccount = t.name === 'gemini' ? await t.page.evaluate(readGeminiAccount) : null;
+                state = await t.page.evaluate(t.check, { account: geminiAccount, org: ANTHROPIC_ORG, currentAccount });
             } catch {
                 continue; // mid-navigation or a tab that is gone
             }

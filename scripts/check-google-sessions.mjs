@@ -1,7 +1,7 @@
 // Is the provider Google session still alive? Answers "will X log us out?"
 // after running any browser-facing feature, and names which account is where.
 //
-//   node scripts/check-google-sessions.mjs [account] [--profile=shared|gemini]
+//   node scripts/check-google-sessions.mjs [account] [--profile=shared|usage]
 //
 // Reads Chrome's own account record plus each AI Studio index: the account the
 // page shows and whether the rate-limit table renders. Account defaults to
@@ -11,6 +11,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { profileFromArgv } from '../src/agents/usage-monitor/profiles.js';
+import { readGeminiAccount } from '../src/agents/usage-monitor/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
@@ -58,10 +59,10 @@ try {
         await page.waitForFunction(() => document.querySelectorAll('table tbody tr').length > 0, { timeout: 12000 }).catch(() => {});
         const s = await page.evaluate(() => ({
             href: location.href.replace('https://aistudio.google.com', ''),
-            account: (document.body.innerText.match(/[\w.+-]+@[\w.-]+\.\w+/) || [null])[0],
             rows: document.querySelectorAll('table tbody tr').length,
             noProject: /No Cloud Projects Available/i.test(document.body.innerText),
         }));
+        s.account = await page.evaluate(readGeminiAccount);
         if (wanted && s.account === wanted) found = true;
         console.log(`/u/${i} -> ${s.href}  account=${s.account}  tableRows=${s.rows}  noProject=${s.noProject}`);
     }

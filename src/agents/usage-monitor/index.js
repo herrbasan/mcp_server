@@ -6,13 +6,22 @@
 //
 // Extraction routes (see documentation/tools/usage-monitor.md):
 //   z.ai      direct API with gateway-config key (quota endpoint)
-//   gemini    DOM scrape (rate-limit table w/ range forced to 1 Day + spend page).
-//             Needs an account that has an AI Studio project — the table renders
-//             per project, not per account (david@raum.com).
-//   kimi      page-context RPC, Bearer from localStorage
-//   minimax   page-context fetch, cookies
-//   openai    DOM scrape (span matching "$X / $Y")
-//   anthropic console JSON (current_spend / spend_limits / prepaid credits)
+//   gemini    two routes, selected by agents.usage-monitor.gemini.source:
+//             "gcp"    — BigQuery billing export (spend) + Cloud Monitoring
+//                        quota series (rate limits). No browser, no session to
+//                        expire. Service-account key, see gemini-gcp.js.
+//             "scrape" — DOM scrape of the AI Studio rate-limit table + spend
+//                        page. Needs an account that has an AI Studio project;
+//                        the Google session expires every few days.
+//   kimi      direct REST with gateway key (coding/v1/usages); "browser"
+//             source keeps the console RPC for the monthly credit ratio
+//   minimax   direct REST with gateway key (token_plan/remains); "browser"
+//             source uses the console cookies for the M Plan credit balance
+//   openai    org admin key → /v1/organization/costs (daily buckets);
+//             "browser" source scrapes the "$X / $Y" span
+//   anthropic org admin key → /v1/organizations/cost_report (daily buckets);
+//             "browser" source reads the console JSON (current_spend /
+//             spend_limits / prepaid credits)
 //   deepseek  direct API with gateway-config key
 //   openrouter direct API with gateway-config key
 //
@@ -27,6 +36,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { getLogger } from '../../utils/logger.js';
 import { PROFILES } from './profiles.js';
+import { extractGeminiGcp } from './gemini-gcp.js';
 
 const logger = getLogger();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -195,9 +205,39 @@ function parseNum(s) {
 // indices when the first one is not the account we want.
 const GEMINI_INDEXES = [0, 1, 2, 3];
 let geminiAccount = null;     // agents.usage-monitor.geminiAccount
+let geminiSource = 'scrape';  // agents.usage-monitor.gemini.source: "gcp" | "scrape"
+let geminiConf = {};          // agents.usage-monitor.gemini, per source
+let minimaxSource = 'api';    // agents.usage-monitor.minimax.source: "api" | "browser"
+let kimiSource = 'api';       // agents.usage-monitor.kimi.source: "api" | "browser"
+let openaiSource = 'api';     // agents.usage-monitor.openai.source: "api" | "browser"
+let anthropicSource = 'api';  // agents.usage-monitor.anthropic.source: "api" | "browser"
+let openaiConf = {};
+let anthropicConf = {};
 let signInAttempted = false;  // one credential sign-in per process, never a retry loop
 
 function geminiPassword() { return process.env.USAGE_MONITOR_GEMINI_PASSWORD || null; }
+
+// Serialized into the page by Puppeteer, so this must stay self-contained.
+// AI Studio's account switcher is hidden from innerText (2026-12-01), while its
+// aria-label/textContent still identify the signed-in account.
+export function readGeminiAccount() {
+    const switcher = document.querySelector('.account-switcher-button, button[aria-label^="Google Account:"]');
+    const sources = [switcher?.getAttribute('aria-label'), switcher?.textContent, document.body?.innerText];
+    for (const source of sources) {
+        const match = String(source || '').match(/[\w.+-]+@[\w.-]+\.\w+/);
+        if (match) return match[0];
+    }
+    return null;
+}
+
+export function parseGeminiTpmCell(text) {
+    const m = String(text).match(/^([\d.,]+\s*[KMB]?)\s*\/\s*([\d.,]+\s*[KMB]?|Unlimited)$/i);
+    if (!m) throw new Error(`gemini: TPM cell unparseable: "${text}"`);
+    const used = parseNum(m[1]);
+    if (/^unlimited$/i.test(m[2].trim())) return { used, limit: null, usedPct: 0, unlimited: true };
+    const limit = parseNum(m[2]);
+    return { used, limit, usedPct: Math.round((used / limit) * 100) };
+}
 
 async function geminiProbe(page, index) {
     await page.goto(`https://aistudio.google.com/u/${index}/rate-limit`, { waitUntil: 'domcontentloaded', timeout: 45000 });
@@ -216,11 +256,13 @@ async function geminiProbe(page, index) {
     // them only once the app has painted, or "no account found" and "table
     // missing" are just statements about page load timing.
     await page.waitForFunction(() => /Time Range|No Cloud Projects Available/.test(document.body.innerText), { timeout: 20000 }).catch(() => {});
+    await page.waitForFunction(() => document.querySelector('.account-switcher-button, button[aria-label^="Google Account:"]')
+        || document.querySelector('table tbody tr') || /No Cloud Projects Available/.test(document.body.innerText), { timeout: 20000 }).catch(() => {});
     const page1 = await page.evaluate(() => ({
-        account: (document.body.innerText.match(/[\w.+-]+@[\w.-]+\.\w+/) || [null])[0],
         hasTable: !!document.querySelector('table'),
         noProject: /No Cloud Projects Available/i.test(document.body.innerText),
     }));
+    page1.account = await page.evaluate(readGeminiAccount);
     return { index, state: 'ok', ...page1 };
 }
 
@@ -334,7 +376,7 @@ async function geminiSession(page) {
     throw new Error(`gemini: ${geminiAccount || 'the configured account'} is not signed in in the gemini profile (${seen.join('; ')}) — ${remedy}`);
 }
 
-async function extractGemini(page) {
+async function extractGeminiScrape(page) {
     // 1) rate-limit table with range forced to "1 Day"
     const target = await geminiSession(page);
     const base = `https://aistudio.google.com/u/${target.index}`;
@@ -345,9 +387,9 @@ async function extractGemini(page) {
     const tableReady = target.hasTable || await page.waitForSelector('table', { timeout: 25000 }).then(() => true).catch(() => false);
     if (!tableReady) {
         const state = await page.evaluate(() => ({
-            account: (document.body.innerText.match(/[\w.+-]+@[\w.-]+\.\w+/) || ['unknown account'])[0],
             noProject: /No Cloud Projects Available/i.test(document.body.innerText),
         }));
+        state.account = await page.evaluate(readGeminiAccount) || 'unknown account';
         throw new Error(state.noProject
             ? `gemini: no AI Studio project for ${state.account} — the page shows "No Cloud Projects Available", so no rate-limit table can render. Import a project into that account, or point geminiAccount at the one that owns the Gemini API project (config.json), then re-run.`
             : `gemini: rate-limit table never rendered (url ${page.url().slice(0, 110)}, account ${state.account})`);
@@ -382,13 +424,9 @@ async function extractGemini(page) {
     `);
     const tpmWindows = [];
     for (const row of tpmRows) {
-        const m = row.tpm.match(/^([\d.,]+\s*[KMB]?)\s*\/\s*([\d.,]+\s*[KMB]?)$/i);
-        if (!m) throw new Error(`gemini: TPM cell unparseable: "${row.tpm}"`);
-        const used = parseNum(m[1]);
-        const limit = parseNum(m[2]);
         tpmWindows.push({
             kind: 'tpm-day', model: row.model, status: row.status,
-            used, limit, usedPct: Math.round((used / limit) * 100)
+            ...parseGeminiTpmCell(row.tpm)
         });
     }
     if (!tpmWindows.length) throw new Error('gemini: no TPM rows after parse');
@@ -424,7 +462,89 @@ async function extractGemini(page) {
     ] };
 }
 
-async function extractKimi(page) {
+// The source is a deployment decision, not a fallback: "gcp" means the browser
+// path is never attempted, and a misconfigured GCP setup fails loudly instead of
+// quietly falling back to the scraper that keeps logging itself out.
+async function extractGemini(page) {
+    if (geminiSource === 'gcp') return extractGeminiGcp(geminiConf);
+    if (geminiSource !== 'scrape') throw new Error(`gemini: unknown source "${geminiSource}" — set agents.usage-monitor.gemini.source to "gcp" or "scrape"`);
+    return extractGeminiScrape(page);
+}
+
+// Kimi Code subscription — verified live 2026-12-05 with the gateway's sk-kimi
+// key. The same numbers the console reports arrive here without a browser:
+// the `usages` entries carry the already-computed used_ratio (0.4095 → 41%,
+// matching the console) and booster_wallet carries the Extra Usage wallet in
+// micro-currency (amountLeft 828592722 → $8.29, the figure the card shows).
+//
+// The window set depends on the plan and changed under us (probed live
+// 2026-12-24): legacy plans return limit_5h + limit_7d; migrated plans drop
+// limit_7d and return limit_month_total + limit_month_code (shared membership
+// pool and the Kimi Code sub-pool). limit_5h is on every plan — it is the one
+// required window.
+//
+// Not in this payload: the console's subscription-credit ratio (the
+// GetSubscriptionStats.subscriptionBalance), so that one window still needs
+// `source: "browser"`.
+export function kimiWindowsFromApi(payload) {
+    const u = payload?.usages;
+    if (!u?.limit_5h) throw new Error('kimi API: usages.limit_5h missing');
+
+    const usedPct = (ratio, label) => {
+        const n = Number(ratio);
+        if (!Number.isFinite(n)) throw new Error(`kimi API: ${label} used_ratio unparseable ("${ratio}")`);
+        return Math.round(n * 100);
+    };
+    const resetAt = (iso, label) => {
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) throw new Error(`kimi API: ${label} reset_time unparseable ("${iso}")`);
+        return d.toISOString();
+    };
+    const window = (entry, kind, label, note) => ({
+        kind,
+        usedPct: usedPct(entry.used_ratio, label),
+        resetAt: resetAt(entry.reset_time, label),
+        primary: true,
+        ...(note ? { note } : {})
+    });
+
+    const windows = [window(u.limit_5h, '5h', '5h')];
+    if (u.limit_7d) windows.push(window(u.limit_7d, 'weekly', 'weekly'));
+    if (u.limit_month_total) windows.push(window(u.limit_month_total, 'monthly', 'month_total', 'monthly total'));
+    if (u.limit_month_code) windows.push(window(u.limit_month_code, 'monthly', 'month_code', 'Kimi Code'));
+
+    const wallet = payload?.booster_wallet;
+    if (wallet?.balance) {
+        const remaining = Number(wallet.balance.amountLeft) / 1e8;
+        if (!Number.isFinite(remaining)) throw new Error(`kimi API: wallet amountLeft unparseable ("${wallet.balance.amountLeft}")`);
+        const pool = { kind: 'pool', unit: 'USD', remaining: Math.round(remaining * 100) / 100, note: 'Extra Usage wallet' };
+        if (wallet.monthlyChargeLimitEnabled) {
+            const cents = (money, label) => {
+                const n = Number(money?.priceInCents);
+                if (!Number.isFinite(n)) throw new Error(`kimi API: wallet ${label} unparseable`);
+                return n / 100;
+            };
+            pool.limit = cents(wallet.monthlyChargeLimit, 'monthlyChargeLimit');
+            pool.used = cents(wallet.monthlyUsed, 'monthlyUsed');
+            pool.usedPct = Math.round((pool.used / pool.limit) * 100);
+        }
+        windows.push(pool);
+    }
+
+    return { windows };
+}
+
+async function extractKimiApi() {
+    const m = gatewayModel(/api\.kimi\.ai/);
+    if (!m.apiKey) throw new Error('kimi: the gateway model carries no apiKey');
+    const res = await fetch(new URL(m.endpoint).origin + '/coding/v1/usages', {
+        headers: { Authorization: `Bearer ${m.apiKey}` }, signal: AbortSignal.timeout(15000)
+    });
+    if (!res.ok) throw new Error(`kimi API HTTP ${res.status}`);
+    return kimiWindowsFromApi(await res.json());
+}
+
+async function extractKimiBrowser(page) {
     await page.goto('https://www.kimi.ai/code/console', { waitUntil: 'domcontentloaded', timeout: 45000 });
     // The SPA refreshes the short-lived access_token on load. Give it time,
     // then re-read the token fresh right before the call.
@@ -475,7 +595,73 @@ async function extractKimi(page) {
     return { windows };
 }
 
-async function extractMinimax(page) {
+// "api" is the default: the key does not expire. "browser" is kept for the
+// monthly subscription-credit ratio, which only the console RPC exposes.
+async function extractKimi(page) {
+    if (kimiSource === 'api') return extractKimiApi();
+    if (kimiSource !== 'browser') throw new Error(`kimi: unknown source "${kimiSource}" — set agents.usage-monitor.kimi.source to "api" or "browser"`);
+    return extractKimiBrowser(page);
+}
+
+// Verified live 2026-12-05 with the gateway's MiniMax key: this endpoint answers
+// an API key with the same plan windows the console renders from cookies (console
+// 43% weekly used vs API 56% remaining at the same minute — the same figure with
+// the rounding on the other side). Unlike the console call it reports REMAINING
+// percent, so used = 100 − remaining.
+//
+// Plan windows only. The M Plan credit balance lives on the console
+// (`backend/account/token_plan_credit`) and `/v1/account/balance` answers
+// "api key is not an admin key", so credits are the one reason to keep the
+// browser route available.
+export function minimaxWindowsFromApi(payload) {
+    const base = payload?.base_resp;
+    if (base && base.status_code !== 0) {
+        throw new Error(`minimax API: ${base.status_msg || `status_code ${base.status_code}`}`);
+    }
+    const list = payload?.model_remains;
+    if (!Array.isArray(list) || !list.length) throw new Error('minimax API: no model_remains');
+    const m = list.find(x => x.model_name === 'general') || list[0];
+
+    const usedPct = (remaining, label) => {
+        const n = Number(remaining);
+        if (!Number.isFinite(n)) throw new Error(`minimax API: ${label} remaining unparseable ("${remaining}")`);
+        return Math.round(100 - n);
+    };
+    const resetAt = (ms, label) => {
+        const d = new Date(Number(ms));
+        if (Number.isNaN(d.getTime())) throw new Error(`minimax API: ${label} end_time unparseable ("${ms}")`);
+        return d.toISOString();
+    };
+
+    const windows = [{
+        kind: '5h',
+        usedPct: usedPct(m.current_interval_remaining_percent, '5h'),
+        resetAt: resetAt(m.end_time, '5h'),
+        primary: true
+    }];
+    // status 3 = unlimited / not enforced, same signature the console route reads.
+    if (m.current_weekly_status !== 3) {
+        windows.push({
+            kind: 'weekly',
+            usedPct: usedPct(m.current_weekly_remaining_percent, 'weekly'),
+            resetAt: resetAt(m.weekly_end_time, 'weekly'),
+            primary: true
+        });
+    }
+    return { windows };
+}
+
+async function extractMinimaxApi() {
+    const m = gatewayModel(/api\.minimax\.io/);
+    if (!m.apiKey) throw new Error('minimax: the gateway model carries no apiKey');
+    const res = await fetch(new URL(m.endpoint).origin + '/v1/token_plan/remains', {
+        headers: { Authorization: `Bearer ${m.apiKey}` }, signal: AbortSignal.timeout(15000)
+    });
+    if (!res.ok) throw new Error(`minimax API HTTP ${res.status}`);
+    return minimaxWindowsFromApi(await res.json());
+}
+
+async function extractMinimaxBrowser(page) {
     await page.goto('https://platform.minimax.io/console/usage', { waitUntil: 'domcontentloaded', timeout: 45000 });
     const res = await evalOn(page, `
         const r = await fetch('https://platform.minimax.io/backend/account/token_plan/remains_percent', { credentials: 'include' });
@@ -534,7 +720,141 @@ async function extractMinimax(page) {
     return { windows };
 }
 
+// "api" is the default because it cannot be signed out; "browser" is kept for
+// the one figure the API does not expose (the M Plan credit balance).
+async function extractMinimax(page) {
+    if (minimaxSource === 'api') return extractMinimaxApi();
+    if (minimaxSource !== 'browser') throw new Error(`minimax: unknown source "${minimaxSource}" — set agents.usage-monitor.minimax.source to "api" or "browser"`);
+    return extractMinimaxBrowser(page);
+}
+
+// ── admin-key providers (no browser) ────────────────────────────────────
+// Both vendors report *cost by day*, and only for finished days, so the current
+// day is always missing from the figure — the trade for a key that never logs
+// out. Neither exposes the console's self-selected monthly budget, so the limit
+// is config (agents.usage-monitor.<provider>.monthlyLimit).
+
+function monthWindowUtc() {
+    const now = new Date();
+    const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const next = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+    return { start, end: now, next };
+}
+
+function adminConfig(provider, conf) {
+    const key = process.env[conf.adminKeyEnv];
+    if (!key) throw new Error(`${provider}: ${conf.adminKeyEnv} is not set in .env — create an admin key in the ${provider} console and add it`);
+    if (!(Number(conf.monthlyLimit) > 0)) {
+        throw new Error(`${provider}: set agents.usage-monitor.${provider}.monthlyLimit (USD) — the admin API reports spend but not the console budget`);
+    }
+    return { key, monthlyLimit: Number(conf.monthlyLimit) };
+}
+
+function monthlySpendWindow({ used, cfg, provider, note }) {
+    const rounded = Math.round(used * 100) / 100;
+    const { next } = monthWindowUtc();
+    return {
+        kind: 'monthly', used: rounded, limit: cfg.monthlyLimit, unit: 'USD',
+        usedPct: Math.round((rounded / cfg.monthlyLimit) * 100),
+        resetAt: next.toISOString(),
+        note: `${provider} admin API, daily buckets — today is not included${note ? `; ${note}` : ''}`,
+        primary: true
+    };
+}
+
+// OpenAI: GET /v1/organization/costs, buckets of results carrying
+// amount {value, currency}. Values are already USD decimals.
+export function openaiCostWindow(payload, cfg) {
+    const buckets = payload?.data;
+    if (!Array.isArray(buckets)) throw new Error('openai admin: costs payload has no data[]');
+    let used = 0;
+    for (const bucket of buckets) {
+        for (const row of bucket.results || []) {
+            const currency = row.amount?.currency;
+            if (currency && String(currency).toLowerCase() !== 'usd') {
+                throw new Error(`openai admin: cost reported in ${currency}, expected usd`);
+            }
+            const value = Number(row.amount?.value);
+            if (!Number.isFinite(value)) throw new Error(`openai admin: unparseable amount "${row.amount?.value}"`);
+            used += value;
+        }
+    }
+    return { windows: [monthlySpendWindow({ used, cfg, provider: 'openai' })] };
+}
+
+async function extractOpenaiAdmin(conf) {
+    const cfg = adminConfig('openai', conf);
+    const { start } = monthWindowUtc();
+    const url = new URL('https://api.openai.com/v1/organization/costs');
+    url.searchParams.set('start_time', String(Math.floor(start.getTime() / 1000)));
+    url.searchParams.set('bucket_width', '1d');
+    url.searchParams.set('limit', '31');
+    const res = await fetch(url, { headers: { Authorization: `Bearer ${cfg.key}` }, signal: AbortSignal.timeout(20000) });
+    const text = await res.text();
+    if (!res.ok) throw new Error(`openai admin HTTP ${res.status} — ${text.slice(0, 200)}`);
+    return openaiCostWindow(JSON.parse(text), cfg);
+}
+
+// Anthropic: GET /v1/organizations/cost_report, daily buckets whose rows carry
+// `amount` as decimal strings in cents. Needs a Console *organization* admin key
+// (an individual Console account cannot mint one).
+export function anthropicCostWindow(payload, cfg) {
+    const buckets = payload?.data;
+    if (!Array.isArray(buckets)) throw new Error('anthropic admin: cost payload has no data[]');
+    let cents = 0;
+    for (const bucket of buckets) {
+        for (const row of bucket.results || []) {
+            const currency = row.currency ?? 'USD';
+            if (String(currency).toUpperCase() !== 'USD') {
+                throw new Error(`anthropic admin: cost reported in ${currency}, expected USD`);
+            }
+            const value = Number(row.amount);
+            if (!Number.isFinite(value)) throw new Error(`anthropic admin: unparseable amount "${row.amount}"`);
+            cents += value;
+        }
+    }
+    return { windows: [monthlySpendWindow({ used: cents / 100, cfg, provider: 'anthropic' })] };
+}
+
+async function extractAnthropicAdmin(conf) {
+    const cfg = adminConfig('anthropic', conf);
+    const { start, end } = monthWindowUtc();
+    const url = new URL('https://api.anthropic.com/v1/organizations/cost_report');
+    url.searchParams.set('starting_at', start.toISOString());
+    url.searchParams.set('ending_at', end.toISOString());
+    url.searchParams.set('bucket_width', '1d');
+
+    let payload;
+    for (let page = 0; page < 5; page++) {
+        const res = await fetch(url, {
+            headers: { 'x-api-key': cfg.key, 'anthropic-version': '2026-10-21' },
+            signal: AbortSignal.timeout(20000)
+        });
+        const text = await res.text();
+        if (!res.ok) throw new Error(`anthropic admin HTTP ${res.status} — ${text.slice(0, 200)}`);
+        const body = JSON.parse(text);
+        payload = payload || { data: [] };
+        payload.data.push(...(body.data || []));
+        if (!body.has_more) break;
+        if (!body.next_page) throw new Error('anthropic admin: has_more without next_page');
+        url.searchParams.set('page', body.next_page);
+    }
+    return anthropicCostWindow(payload, cfg);
+}
+
 async function extractOpenai(page) {
+    if (openaiSource === 'api') return extractOpenaiAdmin(openaiConf);
+    if (openaiSource !== 'browser') throw new Error(`openai: unknown source "${openaiSource}" — set agents.usage-monitor.openai.source to "api" or "browser"`);
+    return extractOpenaiBrowser(page);
+}
+
+async function extractAnthropic(page) {
+    if (anthropicSource === 'api') return extractAnthropicAdmin(anthropicConf);
+    if (anthropicSource !== 'browser') throw new Error(`anthropic: unknown source "${anthropicSource}" — set agents.usage-monitor.anthropic.source to "api" or "browser"`);
+    return extractAnthropicBrowser(page);
+}
+
+async function extractOpenaiBrowser(page) {
     await page.goto('https://platform.openai.com/usage', { waitUntil: 'networkidle2', timeout: 60000 });
     // SPA renders late; poll for the spend span instead of a fixed wait
     const res = await evalOn(page, `
@@ -561,7 +881,7 @@ const ANTHROPIC_ORG = '1880fff6-d300-41e2-b981-7d13e4869b58';
 // spend (the dashboard read 35% used while the console said 1%). Both faults
 // vanish against the JSON the dashboard itself consumes: same numbers, in
 // cents, locale-free, with an ISO reset timestamp instead of a translated word.
-async function extractAnthropic(page) {
+async function extractAnthropicBrowser(page) {
     await page.goto('https://platform.claude.com/dashboard', { waitUntil: 'domcontentloaded', timeout: 60000 });
     const base = `https://platform.claude.com/api/organizations/${ANTHROPIC_ORG}`;
     let res;
@@ -675,15 +995,24 @@ async function extractOpenrouter() {
 // reorders the dashboard. Execution order follows too — providers are
 // independent, interleaving browser/direct is harmless.
 const PROVIDERS = [
-    { name: 'kimi', browser: 'usage', fn: extractKimi },
+    { name: 'kimi', browser: () => (kimiSource === 'browser' ? 'usage' : false), fn: extractKimi },
     { name: 'zai', browser: false, fn: extractZai },
-    { name: 'minimax', browser: 'usage', fn: extractMinimax },
+    { name: 'minimax', browser: () => (minimaxSource === 'browser' ? 'usage' : false), fn: extractMinimax },
     { name: 'deepseek', browser: false, fn: extractDeepseek },
-    { name: 'gemini', browser: 'usage', fn: extractGemini },
+    // Browser only when the scrape route is configured; the GCP route must not
+    // pay for a Chrome launch it never looks at.
+    { name: 'gemini', browser: () => (geminiSource === 'scrape' ? 'usage' : false), fn: extractGemini },
     { name: 'openrouter', browser: false, fn: extractOpenrouter },
-    { name: 'openai', browser: 'usage', fn: extractOpenai },
-    { name: 'anthropic', browser: 'usage', fn: extractAnthropic }
+    { name: 'openai', browser: () => (openaiSource === 'browser' ? 'usage' : false), fn: extractOpenai },
+    { name: 'anthropic', browser: () => (anthropicSource === 'browser' ? 'usage' : false), fn: extractAnthropic }
 ];
+
+// A provider's browser slot is either a profile key or a predicate that answers
+// whether one is needed this cycle. Callers outside runCycle (probe scripts)
+// resolve it the same way instead of guessing.
+export function providerProfile(p) {
+    return typeof p.browser === 'function' ? p.browser() : p.browser;
+}
 
 async function runCycle() {
     if (running) return { skipped: true, reason: 'already running' };
@@ -699,19 +1028,20 @@ async function runCycle() {
     const pages = new Map(); // profile key -> page
     try {
         for (const p of PROVIDERS) {
+            const profile = providerProfile(p);
             try {
                 let result;
-                if (p.browser) {
-                    let page = pages.get(p.browser);
+                if (profile) {
+                    let page = pages.get(profile);
                     if (!page) {
-                        const b = await getBrowser(p.browser);
+                        const b = await getBrowser(profile);
                         page = await b.newPage();
                         // New headless still advertises 'HeadlessChrome' in the
                         // UA — OpenAI's Cloudflare gates on it. Stripping the
                         // marker passes (verified 2026-09-27). On a normal UA
                         // the replace is a no-op, so attach mode is unaffected.
                         await page.setUserAgent((await b.userAgent()).replace('Headless', ''));
-                        pages.set(p.browser, page);
+                        pages.set(profile, page);
                     }
                     result = await p.fn(page);
                 } else {
@@ -728,7 +1058,7 @@ async function runCycle() {
                 providerHealth.set(p.name, { lastOk: prevHealth.lastOk || null, lastError: err.message, consecutiveFailures: consecutive,
                     okCount: prevHealth.okCount || 0, errCount: (prevHealth.errCount || 0) + 1 });
                 logger.warn(`[UsageMonitor] ${p.name}: FAILED (${consecutive}x consecutive) — ${err.message} (keeping last-good)`, null, 'Usage');
-                const failedPage = p.browser ? pages.get(p.browser) : null;
+                const failedPage = profile ? pages.get(profile) : null;
                 if (failedPage) await debugCapture(failedPage, p.name, err);
                 if (consecutive === ESCALATE_AFTER) {
                     // Once per episode (exactly on the 3rd), not every cycle.
@@ -775,15 +1105,31 @@ export async function init(context) {
     const intervalMin = conf.intervalMinutes ?? DEFAULT_INTERVAL_MIN;
     const autoStart = conf.autoStart !== false;
     geminiAccount = conf.geminiAccount || process.env.USAGE_MONITOR_GEMINI_ACCOUNT || null;
+    geminiConf = conf.gemini || {};
+    geminiSource = geminiConf.source || 'scrape';
+    minimaxSource = conf.minimax?.source || 'api';
+    kimiSource = conf.kimi?.source || 'api';
+    // Defaults for the admin routes carry the env-var name the key must live in,
+    // so a missing key names itself instead of reading as "extraction failed".
+    openaiConf = { adminKeyEnv: 'USAGE_MONITOR_OPENAI_ADMIN_KEY', ...(conf.openai || {}) };
+    anthropicConf = { adminKeyEnv: 'USAGE_MONITOR_ANTHROPIC_ADMIN_KEY', ...(conf.anthropic || {}) };
+    openaiSource = conf.openai?.source || 'api';
+    anthropicSource = conf.anthropic?.source || 'api';
 
     if (autoStart) {
         // first run shortly after boot, then on the timer
         setTimeout(() => { runCycle().catch(e => logger.error('[UsageMonitor] initial cycle failed', e, null, 'Usage')); }, 15000);
         scheduler = setInterval(() => { runCycle().catch(e => logger.error('[UsageMonitor] cycle failed', e, null, 'Usage')); }, intervalMin * 60 * 1000);
         nextRunAt = new Date(Date.now() + intervalMin * 60 * 1000).toISOString();
-        logger.info(`[UsageMonitor] started — every ${intervalMin} min, output ${OUT_PATH}, gemini account ${geminiAccount || 'unset'}`, null, 'Usage');
+        logger.info(`[UsageMonitor] started — every ${intervalMin} min, output ${OUT_PATH}, gemini source ${geminiSource}${geminiSource === 'scrape' ? ` (account ${geminiAccount || 'unset'})` : ''}`, null, 'Usage');
     }
-    return {};
+    return {
+        readSnapshot: () => {
+            if (!fs.existsSync(OUT_PATH)) return null;
+            return JSON.parse(fs.readFileSync(OUT_PATH, 'utf8'));
+        },
+        outputPath: OUT_PATH,
+    };
 }
 
 export async function shutdown() {
@@ -812,4 +1158,30 @@ export async function usage_status(args, context) {
         lastRun, lastDurationMs, nextRunAt, running,
         output: OUT_PATH, health
     }, null, 2) }] };
+}
+
+// The last completed cycle, read from the cache — no scrape, no browser.
+// The dashboard at localweb shows this; this is the same numbers for a model.
+// One line per provider so a session-start glance costs ~30 tokens.
+export async function usage_snapshot(args, context) {
+    const state = readState();
+    if (!state || !state.providers) {
+        return { content: [{ type: 'text', text: 'No usage data yet — the first collection cycle has not run (use usage_scan to run one now).' }], isError: true };
+    }
+    const ageMin = state.updatedAt ? Math.round((Date.now() - Date.parse(state.updatedAt)) / 60000) : null;
+    const lines = [];
+    for (const [name, prov] of Object.entries(state.providers)) {
+        if (!prov || !Array.isArray(prov.windows)) continue;
+        const parts = prov.windows.map(w => {
+            if (w.kind === 'pool' || w.unit) return `${w.kind}: ${w.remaining ?? w.used}/${w.limit ?? '?'} ${w.unit || ''}${w.usedPct ? ` (${w.usedPct}%)` : ''}`.trim();
+            return `${w.kind}: ${w.usedPct ?? '?'}%${w.resetAt ? ` ↻ ${w.resetAt.slice(5, 16).replace('T', ' ')}` : ''}`;
+        });
+        lines.push(`${name}: ${parts.join(' · ')}`);
+    }
+    const text = [
+        `LLM subscription usage — updated ${state.updatedAt}${ageMin !== null ? ` (${ageMin} min ago)` : ''}`,
+        ...lines,
+        state.stale?.length ? `stale (failed this cycle): ${state.stale.join(', ')}` : null,
+    ].filter(Boolean).join('\n');
+    return { content: [{ type: 'text', text }] };
 }

@@ -1,6 +1,6 @@
 # usage-monitor — provider subscription usage
 
-Reference documentation for the usage-monitor agent. Last verified 2026-11-10
+Reference documentation for the usage-monitor agent. Last verified 2026-12-22
 against `src/agents/usage-monitor/index.js` and a live cycle.
 
 ## What it is
@@ -25,8 +25,19 @@ the card shows the reason instead of hiding the last known figures.
 ## Tools
 
 - **`usage_scan`** — run a cycle now, bypassing the timer; returns the snapshot.
+  ~9 s and opens browser profiles — not for a routine glance.
 - **`usage_status`** — timer state, last run + duration, per-provider
   last-success age and last error. Read-only.
+- **`usage_snapshot`** — **the quotas as of the last cycle**, read straight from
+  `data/usage-limits.json`, no scrape. One line per provider (`kimi: 5h: 2% ↻
+  12-22 20:08 · weekly: 3% ↻ 12-27 13:08 · pool: 8.29/100 USD`); the header
+  names the cache age, `stale` providers are listed. ~30 tokens.
+
+  It exists so a model can *know what the dashboard shows*: localweb carried
+  these numbers all day, but no tool read the cache. Both chat prime
+  directives call it at session start — to pick a model (a provider at 95 %
+  weekly is not the one to hand a long job) and to treat a quota as the first
+  suspect when a provider is slow or refusing.
 
 ## Renewing sessions
 
@@ -49,6 +60,9 @@ is the human-facing landing page listing all six browser providers — useful
 when every session is gone at once, since the script only opens the ones you
 name.
 
+Gemini only needs any of this on the `scrape` route. With `source: "gcp"` there
+is no browser session to renew.
+
 ## Extraction routes
 
 Browser providers run on the monitor's OWN Chrome profile
@@ -57,18 +71,89 @@ attach-or-launch, so the logins Dave established persist and a scrape cannot
 sign out the browser agent's `shared` profile (2026-11-02 split). A headless
 launch strips `Headless` from the UA (OpenAI's Cloudflare gates on it).
 
+Key-based routes answer an API key without a browser: z.ai, deepseek and
+openrouter always did; gemini (`gcp`), minimax (`api`), kimi (`api`) and openai
+(`api`, org admin key) joined them on 2026-12-05. **anthropic** is the last
+browser provider, and on an individual org it has to be: Anthropic only issues
+Admin API keys to Console *team* organizations (`Herrbasan's Individual Org`
+cannot create one), and converting creates an org that would not carry the
+existing spend. Its console route also carries what the admin API would not —
+the self-selected spend limit and the prepaid-credit balance.
+
 | Provider | Route | Notes |
 |---|---|---|
-| kimi | page-context RPC, `access_token` from localStorage | retries once on a stale token |
+| kimi | direct REST with gateway key (`api.kimi.ai/coding/v1/usages`) since 2026-12-05; `agents.usage-monitor.kimi.source: "browser"` uses the console RPC with the localStorage token | `usages.limit_5h`/`limit_7d`/`limit_month_total`/`limit_month_code` carry pre-computed ratios, `booster_wallet` is micro-currency (amountLeft ÷ 1e8); the monthly credit ratio is console-only. Shape changed live 2026-12-24: migrated plans drop `limit_7d` and add `limit_month_total` + `limit_month_code`; `limit_5h` is the one required window |
 | z.ai | direct REST, gateway key (`api.z.ai/api/monitor/usage/quota/limit`) | no browser since 2026-11-10 — the session route needed a human login and died logged-out on 11-08 |
-| minimax | page-context fetch (cookies) | reads the explicit `*_used_percent` fields; weekly only when status ≠ 3 |
+| minimax | direct REST with gateway key (`api.minimax.io/v1/token_plan/remains`) since 2026-12-05; `agents.usage-monitor.minimax.source: "browser"` uses the console cookies instead | API reports remaining percent (used = 100 − remaining) and plan windows only — the M Plan credit balance is console-only, which is the one reason to switch to `browser`; weekly only when status ≠ 3 |
 | deepseek | direct REST, gateway key | balance only |
-| gemini | DOM scrape: rate-limit table (range forced to 1 Day) + spend page | selected by **account identity**, not by `/u/N` — see below |
+| gemini | `source: "gcp"` (active since 2026-12-05): BigQuery billing export + Cloud Monitoring quota series — no browser. `source: "scrape"`: DOM scrape of the AI Studio rate-limit table + spend page | selected by **account identity** on the scrape route, not by `/u/N` — see below |
 | openrouter | direct REST, gateway key | |
-| openai | DOM scrape: the `$X / $Y` spend span | |
-| anthropic | console JSON: `/api/organizations/<org>/current_spend`, `/spend_limits`, `/prepaid/credits` | all amounts in cents |
+| openai | org admin key → `api.openai.com/v1/organization/costs` (daily buckets) since 2026-12-05; `agents.usage-monitor.openai.source: "browser"` scrapes the `$X / $Y` span | key lives in `USAGE_MONITOR_OPENAI_ADMIN_KEY` (.env), limit is `openai.monthlyLimit` — the API reports spend but not the console budget; today's spend appears only after the day closes |
+| anthropic | console JSON: `/api/organizations/<org>/current_spend`, `/spend_limits`, `/prepaid/credits` | all amounts in cents. `anthropic.source: "api"` exists but is unusable on an *individual* org — Anthropic only issues Admin API keys to Console team organizations, and a new org would not carry existing spend |
 
-## Gemini — the account owns the project, not the URL
+## Gemini — Google Cloud route (`source: "gcp"`)
+
+The scrape depended on a live Google session, and that session expires every few
+days (88 consecutive failures by 2026-12-05, each one a "verify it's you" wall no
+automation passes). The figures it read are Google Cloud data, so the monitor
+reads them where Google publishes them.
+
+| Figure | Source | Why that one |
+|---|---|---|
+| Spend this month | BigQuery billing export, one SQL query | The only public source of cost. `cloudbilling` v1 and v1beta have no spend method (checked against both live discovery documents, 2026-12-05), and the Budgets API returns the cap but never the consumption. |
+| Monthly cap | `agents.usage-monitor.gemini.monthlyLimit` (config) | AI Studio's "Project Spend Cap" is AI-Studio-side, not necessarily a Cloud Billing budget, so there is nothing to read it from. One number, rarely changed. |
+| RPM/TPM/RPD usage | Cloud Monitoring `serviceruntime.googleapis.com/quota/{rate/net_usage,allocation/usage,limit}` for `resource.type="consumer_quota"`, `resource.labels.service="generativelanguage.googleapis.com"` | Google publishes no per-model rate-table API; quota series are coarser — per `quota_metric`, not per model. Advisory: the card hides Gemini's `tpm-day` window. |
+
+Setup, once:
+
+1. In the project that owns the Gemini API key: IAM → Service accounts → create
+   `usage-monitor`; grant `roles/bigquery.dataViewer` + `roles/bigquery.jobUser`
+   on the billing-export project and `roles/monitoring.viewer` on the Gemini
+   project. Add a JSON key, save it as `.secrets/usage-monitor-gcp.json`
+   (gitignored).
+2. Billing → Billing export → BigQuery export → enable **Standard usage cost**
+   (create a dataset in the same project). Google writes the table
+   `gcp_billing_export_v1_<billing-account-with-underscores>` on its **first
+   daily export run**, so for up to 24 h the probe reports it as not found —
+   that is a wait, not a misconfiguration.
+3. Copy the table id (`project.dataset.gcp_billing_export_v1_<BILLING_ACCOUNT>`)
+   into `agents.usage-monitor.gemini.billingExport.table`.
+4. `node scripts/probe-gemini-gcp.mjs` — the pre-flight gate. Each hop is named
+   (key, token, table, Monitoring series, extractor) and it exits non-zero until
+   all of them pass.
+5. Restart the server so the running agent loads the code, then `usage_scan`.
+
+```json
+"gemini": {
+  "source": "gcp",
+  "credentialsPath": "D:\\DEV\\mcp_server\\.secrets\\usage-monitor-gcp.json",
+  "monthlyLimit": 150,
+  "currency": "EUR",
+  "rateLimits": true,
+  "billingExport": {
+    "table": "gemini-prod.billing_export.gcp_billing_export_v1_01E8B7_BC1F3B_6D0E1F",
+    "serviceDescription": "Generative Language API",
+    "basis": "gross"
+  }
+}
+```
+
+`projectId` and `billingExport.spendProjectId` default to the service account's
+own project; `billingExport.queryProjectId` names the project billed for the
+query job (defaults to the spend project). `basis` selects the meter: `gross`
+(list cost — what a spend cap guards) or `net` (after credits — what the invoice
+says); the other value rides along in the window's `note`.
+
+Failures are explicit and never silent: a missing key names its path, a key that
+mints but cannot read Monitoring names the IAM grant, an export table with no
+rows for the month lists the services it *does* hold, and a currency that
+differs from `currency` is refused instead of converted.
+
+`source` is a deployment decision, not a fallback — with `"gcp"` the browser path
+is never attempted, and a broken GCP setup reports its own error instead of
+quietly scraping.
+
+## Gemini — the account owns the project, not the URL (scrape route)
 
 The AI Studio rate-limit table renders per **Google Cloud project**, so which
 account is signed in is the whole game. Two accounts share this profile and they
@@ -93,17 +178,23 @@ So the extractor selects **by identity**: `agents.usage-monitor.geminiAccount`
 (config.json, currently `david@raum.com`; `USAGE_MONITOR_GEMINI_ACCOUNT` in
 `.env` overrides it for ad-hoc runs) names the account it needs, it walks
 the indices reading the account each page actually shows, and it uses the one
-that matches. A mismatch does not fall back to whatever account happens to be
-signed in — that fallback is exactly what made the 2026-10-13/14 failures look
-like a selector problem while the monitor was quietly reading an account with
-no project.
+that matches. The current AI Studio UI hides the account switcher from
+`innerText`; identity comes from `.account-switcher-button`'s
+`aria-label`/`textContent`, with the old visible-body text as a fallback. A
+mismatch does not fall back to whatever account happens to be signed in — that
+fallback is exactly what made the 2026-10-13/14 failures look like a selector
+problem while the monitor was quietly reading an account with no project.
+
+A TPM cell may be `0 / Unlimited`. That row is emitted as `usedPct: 0`,
+`limit: null`, `unlimited: true`; no numeric cap is fabricated. Numeric rows
+keep the usual `used` / `limit` / `usedPct` shape.
 
 If the account is not signed in, the cycle fails with the probed list
 (`/u/0: <email>; /u/1: …`) and one of two remedies:
 
 | Path | How | When |
 |---|---|---|
-| Visible | `node scripts/gemini-login.mjs` | Always works. Opens a real Chrome window on the shared profile, waits for you to finish the Google sign-in, verifies the table renders, closes. The session persists in `data/chrome-profile`, so it survives restarts. |
+| Visible | `node scripts/gemini-login.mjs` | Always works. Opens a real Chrome window on the monitor's usage profile, waits for you to finish the Google sign-in, verifies the table renders, closes. The session persists in `data/chrome-profile-usage`, so it survives restarts. |
 | Automated | `USAGE_MONITOR_GEMINI_PASSWORD` in `.env` | Convenience only. Tried at most **once per process**, and only when the account is absent. Google decides: a 2FA/device prompt, a captcha, or "this browser may not be secure" ends as a loud named failure, never a retry loop. Changing the password needs a server restart (dotenv loads at boot). |
 
 History worth keeping: the 2026-10-10 `ERR_TOO_MANY_REDIRECTS` loop on
@@ -124,7 +215,7 @@ decides to do about bot-like search traffic. That is the practical argument for
 keeping the split rather than merging the accounts.
 
 Diagnostic for any "did X log us out?" question:
-`node scripts/check-google-sessions.mjs` — prints Chrome's account record, the
+`node scripts/check-google-sessions.mjs --profile=usage` — prints Chrome's account record, the
 account each `/u/N` resolves to, and whether its rate-limit table renders.
 
 ## Traps already paid for

@@ -13,7 +13,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import puppeteer from 'puppeteer';
 import { PROFILES } from '../src/agents/usage-monitor/profiles.js';
-import { init, shutdown, PROVIDERS } from '../src/agents/usage-monitor/index.js';
+import { init, shutdown, PROVIDERS, providerProfile } from '../src/agents/usage-monitor/index.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const config = JSON.parse(fs.readFileSync(path.join(root, 'config.json'), 'utf8'));
@@ -35,9 +35,10 @@ let browser;
 let owned = false;
 try {
     for (const p of list) {
+        const profile = providerProfile(p);
         try {
             let result;
-            if (p.browser) {
+            if (profile) {
                 if (!browser) {
                     // Attach when a visible window holds the profile, so a probe
                     // never fights it for the lock.

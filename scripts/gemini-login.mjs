@@ -25,6 +25,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { PROFILES } from '../src/agents/usage-monitor/profiles.js';
+import { readGeminiAccount } from '../src/agents/usage-monitor/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
@@ -93,6 +94,8 @@ try {
                 noProject: /No Cloud Projects Available/i.test(document.body.innerText),
                 blocked: /verify it.?s you|2-Step Verification|Couldn.t sign you in|may not be secure/i.test(document.body.innerText),
             }));
+            const currentAccount = await page.evaluate(readGeminiAccount);
+            if (currentAccount && !state.accounts.includes(currentAccount)) state.accounts.push(currentAccount);
         } catch {
             continue; // mid-navigation
         }

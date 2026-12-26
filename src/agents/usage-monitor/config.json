@@ -18,6 +18,14 @@
                 "type": "object",
                 "properties": {}
             }
+        },
+        {
+            "name": "usage_snapshot",
+            "description": "LLM subscription quotas as of the last collection cycle (refreshes every 10 min) — one line per provider (Kimi, z.ai, MiniMax, DeepSeek, Gemini, OpenRouter, OpenAI, Anthropic): window kind, usedPct, reset time, pools with remaining/limit. Read from cache: no scrape, cheap. Use this at session start to know which models are near their limit; use usage_scan only when fresh numbers are required.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
         }
     ]
 }
