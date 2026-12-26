@@ -341,7 +341,7 @@ function refsFor({ host, session, chat, turnId, pendingId }) {
 // host state alone — "what is the state of this turn/handle right now?" — and to
 // answer `unknown` rather than infer. Absence from a tail window, from the
 // event ring, or from a cursor gap is never terminal evidence.
-export function projectTask({ host, session, chat, chatState, sessionState, turnId, pendingId, recovery, source, turnsNextCursor }) {
+export function projectTask({ host, session, chat, chatState, sessionState, turnId, pendingId, pendingHint, recovery, source, turnsNextCursor }) {
   const base = {
     host,
     session,
@@ -356,6 +356,62 @@ export function projectTask({ host, session, chat, chatState, sessionState, turn
     ...(recovery ? { recovery } : {}),
     source,
     references: refsFor({ host, session, chat, turnId, pendingId }),
+  };
+  const activeTurn =
+    chatState && chatState.activeTurn && typeof chatState.activeTurn.id === 'string' ? chatState.activeTurn : null;
+  const activeTurnId = activeTurn ? activeTurn.id : null;
+  const activeTurnEvidence = activeTurn
+    ? { id: activeTurn.id, startedAt: activeTurn.startedAt, parts: partsOf(activeTurn).length }
+    : null;
+  // A steering message is injected into the turn that was already running, so
+  // that turn IS its work: progress is the live turn's parts and its terminal
+  // state is the task's terminal (#108). Delivery/withdrawal is not separately
+  // provable, so the binding is stated explicitly.
+  const steeringResult = (steerTurnId) => {
+    const found = findTurn(chatState, steerTurnId);
+    if (!found) return null;
+    const turn = found.turn;
+    if (found.active) {
+      return {
+        ...base,
+        turnId: steerTurnId,
+        pendingId,
+        state: 'active',
+        steering: true,
+        references: refsFor({ host, session, chat, turnId: steerTurnId, pendingId }),
+        turn: { id: steerTurnId, startedAt: turn.startedAt, parts: partsOf(turn).length },
+        result: turnResult(turn),
+        note:
+          `pending handle ${pendingId} is a steering message injected into running turn ${steerTurnId}; ` +
+          "the turn is this task's live work and progress (steering delivery is not separately provable)",
+      };
+    }
+    const verdict = classifyTurn(turn);
+    return {
+      ...base,
+      turnId: steerTurnId,
+      pendingId,
+      state: taskStateOf(verdict.terminalState),
+      steering: true,
+      hostState: turn.state,
+      terminalState: verdict.terminalState,
+      outcome: verdict.outcome,
+      outcomeBasis: verdict.outcomeBasis,
+      ...(verdict.outcomeConfidence ? { outcomeConfidence: verdict.outcomeConfidence } : {}),
+      references: refsFor({ host, session, chat, turnId: steerTurnId, pendingId }),
+      turn: {
+        id: steerTurnId,
+        startedAt: turn.startedAt,
+        state: turn.state,
+        materialized: turn.isDeferred !== true,
+        parts: turn.isDeferred === true ? undefined : partsOf(turn).length,
+      },
+      result: turnResult(turn),
+      ...(verdict.error ? { error: verdict.error } : {}),
+      ...(verdict.terminalState
+        ? {}
+        : { note: `the steering turn ${steerTurnId} reports state ${JSON.stringify(turn.state)}, which is not terminal` }),
+    };
   };
 
   if (turnId) {
@@ -411,19 +467,29 @@ export function projectTask({ host, session, chat, chatState, sessionState, turn
   if (pendingId) {
     const queued = Array.isArray(chatState && chatState.queuedMessages) ? chatState.queuedMessages : [];
     const entry = queued.find((item) => item && item.id === pendingId);
-    // A queued handle has NO turn. The running turn is the one it will follow (or,
-    // for steering, the one it was injected into) — adopting its id here would
-    // persist a false pending→turn mapping in the backend.
-    const activeTurnId =
-      chatState && chatState.activeTurn && typeof chatState.activeTurn.id === 'string'
-        ? chatState.activeTurn.id
-        : null;
+    const hint = pendingHint && typeof pendingHint === 'object' ? pendingHint : null;
+    // Steering is bound to the running turn it joined: by the live entry's own
+    // kind, or by the send-time hint once the entry has been consumed (#108).
+    const steeringTurnId =
+      entry && entry.kind === 'steering'
+        ? activeTurnId
+        : hint && hint.kind === 'steering' && typeof hint.turnId === 'string'
+          ? hint.turnId
+          : null;
+    if (steeringTurnId) {
+      const bound = steeringResult(steeringTurnId);
+      if (bound) return bound;
+    }
     if (entry) {
+      // A queued handle has NO turn. The running turn is the one it will follow
+      // — adopting its id here would persist a false pending→turn mapping in the
+      // backend. Its live progress is still reported as `activeTurn` evidence.
       return {
         ...base,
         pendingId,
         turnId: null,
         ...(activeTurnId ? { activeTurnId } : {}),
+        ...(activeTurnEvidence ? { activeTurn: activeTurnEvidence } : {}),
         state: 'pending',
         pendingMessage: {
           id: pendingId,
@@ -441,12 +507,17 @@ export function projectTask({ host, session, chat, chatState, sessionState, turn
     return {
       ...base,
       pendingId,
+      ...(activeTurnId ? { activeTurnId } : {}),
+      ...(activeTurnEvidence ? { activeTurn: activeTurnEvidence } : {}),
       ...(recovery ? { recovery } : {}),
       note:
         'this pending handle is not in live chat state: it was consumed, withdrawn or never accepted. ' +
         'A consumed handle can only be tied to its turn through chat/turnStarted.queuedMessageId, which is an ' +
         'action-stream observation — a retained MaterializedTurn carries no queuedMessageId, so after a restart ' +
-        'the pending-to-turn link is not recoverable from host state and is not guessed here',
+        'the pending-to-turn link is not recoverable from host state and is not guessed here' +
+        (activeTurnEvidence
+          ? `; an active turn ${activeTurnEvidence.id} is running (${activeTurnEvidence.parts} parts) — observed evidence of live work, not this handle's turn`
+          : ''),
     };
   }
 

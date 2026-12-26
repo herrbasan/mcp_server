@@ -171,9 +171,16 @@ input uses `kind:'input'`. Queued user input is separate optional
 Fresh watches support restart recovery. A named turn absent from the tail gets
 up to 3 `fetchTurns` pages; exhaustion returns `unknown`. A vanished active turn,
 a truncated history, or an absent pending handle is also `unknown`, never a
-synthesized terminal. Pending handles have no `turnId` until live
+synthesized terminal. A **queued** pending handle has no `turnId` until live
 `chat/turnStarted.queuedMessageId` proves the mapping; `activeTurnId` is advisory
-only and is never a substitute.
+only and is never a substitute. A **steering** handle is different (#108): it is
+injected into the running turn, so it binds to that turn — `steering:true`,
+`state:'active'` with the live `turn` progress while it runs, and its terminal
+verdict once it ends. The binding survives the entry leaving `queuedMessages`
+through the send-time handle hint (RAM-only; after a workshop restart an absent
+handle degrades to `unknown`). An unbound handle watched while a turn is active
+still reports `activeTurnId` and `activeTurn:{id,startedAt,parts}` as live-work
+evidence, never as its own turn and never as stall evidence.
 
 ### `agents.pending`
 

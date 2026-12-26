@@ -1407,6 +1407,37 @@ test('control: a steering removal is not proof of consumption, so it stays uncon
   );
 });
 
+test('control: a consumed steering handle binds to its running turn in watch task (#108)', async () => {
+  await withFakeHost(
+    'tcp',
+    async (fake, transport) => {
+      const host = liveHost(transport);
+      const sent = await host.send({ session: SESSION, text: 'dark-mode addendum', mode: 'auto' });
+      assert.equal(sent.mode, 'steer');
+      assert.ok(['pending', 'unconfirmed'].includes(sent.state));
+
+      // steerConsume removed the entry from queuedMessages; the send-time hint
+      // binds the handle to the turn it was injected into instead of leaving
+      // the task as an unbound unknown that later reads as stalled.
+      const consumed = await host.watch({ session: SESSION, chat: CHAT, pendingId: sent.handle });
+      assert.equal(consumed.task.state, 'active', 'a steering handle tracks the running turn');
+      assert.equal(consumed.task.turnId, 'turn-1');
+      assert.equal(consumed.task.steering, true);
+      assert.equal(consumed.task.terminal, false);
+
+      fake.state.activeTurnOverride = null;
+      fake.state.turns = [{ id: 'turn-1', state: 'complete', responseParts: [{ kind: 'markdown', content: 'done' }] }];
+      const finished = await host.watch({ session: SESSION, chat: CHAT, pendingId: sent.handle });
+      assert.equal(finished.task.state, 'complete');
+      assert.equal(finished.task.turnId, 'turn-1');
+      assert.equal(finished.task.terminal, true);
+
+      await host.dispose();
+    },
+    { steerConsume: true },
+  );
+});
+
 test('control: a dropped socket never retries the action and clientSeq stays monotonic', async () => {
   await withFakeHost('tcp', async (fake, transport) => {
     const host = liveHost(transport);

@@ -535,6 +535,10 @@ export class Host {
   #token = null;
   #channelStates = new Map();
   #ring = [];
+  // Send-time metadata per handle (kind + the steering turn it joined) for
+  // steering correlation (#108). RAM-only: after a restart the kind is only
+  // known while the entry is still listed in queuedMessages.
+  #pendingMeta = new Map();
   #evictedByChannel = new Map();
   #protocolVersion = null;
   #pathStyle = null;
@@ -1050,6 +1054,7 @@ export class Host {
         sessionState: target.sessionState,
         turnId,
         pendingId,
+        pendingHint: pendingId ? this.#pendingMeta.get(pendingId) || null : null,
         recovery,
         turnsNextCursor: target.chatState && target.chatState.turnsNextCursor,
         source: cursor
@@ -1298,6 +1303,10 @@ export class Host {
       id: handle,
       message,
     });
+    if (result.echoed && !result.rejected) {
+      this.#pendingMeta.set(handle, { kind, turnId: kind === 'steering' ? activeTurnId : null, at: Date.now() });
+      while (this.#pendingMeta.size > 512) this.#pendingMeta.delete(this.#pendingMeta.keys().next().value);
+    }
 
     const modelReport = (reported, source) =>
       resolvedModel
@@ -2164,5 +2173,6 @@ export class Host {
     this.#token = null;
     this.#channelStates.clear();
     this.#ring = [];
+    this.#pendingMeta.clear();
   }
 }

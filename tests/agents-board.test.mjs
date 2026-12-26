@@ -691,6 +691,90 @@ test('task: a queued handle never adopts the running (previous) turn as its own'
   assert.match(task.note, /advisory only/);
 });
 
+test('task: a steering handle binds to the running turn it was injected into (#108)', () => {
+  const chatState = {
+    activeTurn: {
+      id: 'turn-S',
+      startedAt: '2026-12-25T20:06:00.000Z',
+      responseParts: [{ kind: 'markdown', content: 'a' }, { kind: 'markdown', content: 'b' }],
+    },
+    queuedMessages: [{ id: 'pnd-steer', kind: 'steering', message: { text: 'addendum' } }],
+    turns: [],
+  };
+  const task = projectTask({ host: 'h', session: SESSION, chat: CHAT, chatState, pendingId: 'pnd-steer', source: { channel: CHAT } });
+
+  assert.equal(task.state, 'active', 'the steering task tracks the running turn, not a stalled pending state');
+  assert.equal(task.turnId, 'turn-S');
+  assert.equal(task.pendingId, 'pnd-steer');
+  assert.equal(task.steering, true);
+  assert.deepEqual(task.turn, { id: 'turn-S', startedAt: '2026-12-25T20:06:00.000Z', parts: 2 });
+  assert.match(task.note, /steering message injected into running turn turn-S/);
+  assert.ok(task.references.some((ref) => ref.kind === 'turn' && ref.turnId === 'turn-S'));
+});
+
+test('task: a consumed steering handle stays bound through the send-time hint (#108)', () => {
+  const chatState = {
+    activeTurn: { id: 'turn-S', startedAt: '2026-12-25T20:06:00.000Z', responseParts: [{ kind: 'markdown' }] },
+    queuedMessages: [],
+    turns: [],
+  };
+  const task = projectTask({
+    host: 'h',
+    session: SESSION,
+    chat: CHAT,
+    chatState,
+    pendingId: 'pnd-steer',
+    pendingHint: { kind: 'steering', turnId: 'turn-S' },
+    source: { channel: CHAT },
+  });
+
+  assert.equal(task.state, 'active');
+  assert.equal(task.turnId, 'turn-S');
+  assert.equal(task.turn.parts, 1);
+});
+
+test('task: a steering hint follows its turn into a terminal classification (#108)', () => {
+  const chatState = {
+    activeTurn: null,
+    queuedMessages: [],
+    turns: [{ id: 'turn-S', state: 'complete', responseParts: [{ kind: 'markdown', content: 'done' }] }],
+  };
+  const task = projectTask({
+    host: 'h',
+    session: SESSION,
+    chat: CHAT,
+    chatState,
+    pendingId: 'pnd-steer',
+    pendingHint: { kind: 'steering', turnId: 'turn-S' },
+    source: { channel: CHAT },
+  });
+
+  assert.equal(task.state, 'complete');
+  assert.equal(task.turnId, 'turn-S');
+  assert.equal(task.terminalState, 'complete');
+  assert.equal(task.steering, true);
+});
+
+test('task: an unbound pending handle reports live active-turn evidence, never stall (#108)', () => {
+  const chatState = {
+    activeTurn: {
+      id: 'turn-S',
+      startedAt: '2026-12-25T20:06:00.000Z',
+      responseParts: [{ kind: 'markdown' }, { kind: 'markdown' }, { kind: 'markdown' }],
+    },
+    queuedMessages: [],
+    turns: [],
+  };
+  const task = projectTask({ host: 'h', session: SESSION, chat: CHAT, chatState, pendingId: 'pnd-gone', source: { channel: CHAT } });
+
+  assert.equal(task.state, 'unknown', 'an unmapped handle is still not bound by guesswork');
+  assert.equal(task.turnId, null);
+  assert.equal(task.activeTurnId, 'turn-S');
+  assert.deepEqual(task.activeTurn, { id: 'turn-S', startedAt: '2026-12-25T20:06:00.000Z', parts: 3 });
+  assert.match(task.note, /active turn turn-S is running \(3 parts\)/);
+  assert.match(task.note, /observed evidence of live work, not this handle's turn/);
+});
+
 test('task: the default queued fallback reports a handle with no turn of its own', () => {
   const chatState = {
     activeTurn: null,
