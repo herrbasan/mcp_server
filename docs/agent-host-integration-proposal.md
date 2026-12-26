@@ -138,7 +138,7 @@ deduplicate dispatches. Tool approvals and session/chat creation stay unreachabl
 |---|---|
 | `agents.approve` | Explicitly approve or deny one live `pending-confirmation` call through `chat/toolCallConfirmed`. Approval sends `confirmed:"user-action"`; denial sends `reason:"denied"|"skipped"`. State—not the echo—settles confirmed/rejected/unconfirmed/absent. No bulk/result approval or edited input. |
 | `agents.watch.task` | Stable delegated-turn projection: `pending|active|complete|failed|cancelled|unknown`, raw `terminalState`, separate `outcome`, stable target references, and bounded `fetchTurns` recovery. Absence is never terminal evidence. |
-| `/agents` | Multi-host/session board with bounded watches, selected-chat transcript/activity tail, instruction/steering, cancellation, and approval controls. Browser mutations are loopback-only + same-origin; remote viewers are read-only. |
+| `/agents` | Multi-host/session board with bounded watches, selected-chat transcript/activity tail, instruction/steering, cancellation, and approval controls. Browser mutations are same-machine-only (loopback or matching socket local/remote addresses) + same-origin; remote viewers are read-only. |
 | `/agents/events` | Snapshot-first SSE with board/session/turn/toolCall projections, `turn.ended` and `turn.attention-required`, exact host/session/chat identity, replay dedupe, and bounded backpressure. |
 
 `complete` is not success: the live VS Code counterexample appended
@@ -249,7 +249,7 @@ Conventions that must hold, same as every other agent: handlers return `{content
 | Creation is ambiguous and VS Code 1.148 accepts duplicate same-URI creates | Fresh UUID per call; exactly one create frame; reconcile by that requested identity through reads; never auto-retry |
 | External creation cannot inherit VS Code's client-side approval/workspace-trust behavior | Discover schema defaults and expose only observed config; report both limitations instead of claiming the editor setting or trust state |
 | Creation consumes watch capacity and has no disposal path | Preflight session/chat slots; retain observations; failed/ambiguous sessions stay visible rather than being hidden |
-| The orchestrating model can approve a destructive call it caused | Only a named live pending call; ambiguity/result approval refused; state verification; loopback-only board mutations; no auto/bulk approval |
+| The orchestrating model can approve a destructive call it caused | Only a named live pending call; ambiguity/result approval refused; state verification; same-machine-only board mutations; no auto/bulk approval |
 | `complete` can still be an interrupted provider response | Separate terminal state from outcome; default unknown; classify interruption only from the exact low-confidence VS Code marker |
 | Session-driven recursion (a session calling `agents.send` on another) | Durable backend task IDs are idempotent; do not add unattended fanout; the run-chain/cycle policy remains a control-phase risk |
 | Orchestrated sessions burning model quota unattended | Notepad/dreaming boundary untouched; fanout is explicit, never scheduled |

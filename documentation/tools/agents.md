@@ -285,9 +285,10 @@ Replayed host sequence events are deduped. Reads are shared/coalesced, the
 catalogue refreshes every 5 s only while a client is attached, and a stalled
 client is dropped rather than buffered without bound.
 
-All browser mutations require POST + JSON + loopback peer + same-origin
-`Origin`/`Sec-Fetch-Site`. A remote board is observation-only and says why. Tool
-results carry top-level `ui:{label:'Open agents board',url:'/agents?…',
+All browser mutations require POST + JSON + same-machine peer + same-origin
+`Origin`/`Sec-Fetch-Site`. A peer is same-machine when it uses loopback or when
+the socket's local and remote addresses match. A remote board is observation-only
+and says why. Tool results carry top-level `ui:{label:'Open agents board',url:'/agents?…',
 mode:'preview'}` links; the page honours host/session/chat/approve focus.
 
 ### Durable chat receiver

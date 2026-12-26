@@ -4,6 +4,7 @@ dist/
 *.log
 logs/
 .env
+.secrets/
 .DS_Store
 data/
 /_Archive/

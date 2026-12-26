@@ -808,14 +808,17 @@ function buildSnapshot() {
 
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 
-// Mutations are loopback-only in this phase: the server binds the LAN, so a
-// board opened from another machine is observation-only and says why.
+// Mutations are same-machine-only: either loopback or a socket whose local and
+// remote addresses match because the browser reached this machine's LAN address.
 export function mutationFor(req) {
-  const remote = req && req.socket ? req.socket.remoteAddress : null;
-  if (!LOOPBACK.has(remote)) {
+  const socket = req && req.socket;
+  const remote = socket ? socket.remoteAddress : null;
+  const local = socket ? socket.localAddress : null;
+  const sameSocketAddress = Boolean(remote && local && remote === local);
+  if (!LOOPBACK.has(remote) && !sameSocketAddress) {
     return {
       allowed: false,
-      reason: `the board is read-only from ${remote || 'a non-loopback address'}; open it on the workshop machine to send, cancel or decide`,
+      reason: `the board is read-only from ${remote || 'a non-local address'}; open it on the workshop machine to send, cancel or decide`,
     };
   }
   return { allowed: true, reason: null };

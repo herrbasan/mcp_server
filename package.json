@@ -7,9 +7,10 @@
         "prestart": "node scripts/check-submodules.mjs",
         "start": "node src/server.js",
         "dev": "node --watch src/server.js",
-        "test:nconvert": "node tests/nconvert-service-smoke.mjs && node tests/nconvert-ux-test.mjs",
+        "test:nconvert": "node tests/nconvert-standalone-smoke.mjs",
+        "test:nconvert-legacy": "node tests/nconvert-service-smoke.mjs && node tests/nconvert-ux-test.mjs",
         "test:upload": "node tests/upload-smoke.mjs",
-        "test:print": "node tests/print-agent-smoke.mjs",
+        "test:print": "node tests/print-agent-smoke.mjs && node tests/print-parent-media-smoke.mjs",
         "test:chart": "node tests/chart-smoke.mjs",
         "test:codereview": "node tests/codereview-agent-test.mjs",
         "test:stylereview": "node tests/stylereview-agent-test.mjs",
@@ -22,7 +23,9 @@
         "test:ndb": "node tests/ndb-mcp-e2e.test.mjs",
         "test:qfacade": "node tests/ndb-query-facade.test.mjs",
         "test:research": "node tests/research-engines.mjs",
-        "test:memory": "node tests/memory-browse.test.mjs && node tests/memory-sync-poisoned.test.mjs",
+        "test:memory": "node tests/memory-browse.test.mjs && node tests/memory-owners.test.mjs && node tests/memory-sync-poisoned.test.mjs",
+        "test:usage-monitor": "node --test tests/usage-monitor-gemini.test.mjs tests/usage-monitor-gemini-gcp.test.mjs tests/usage-monitor-minimax.test.mjs tests/usage-monitor-kimi.test.mjs tests/usage-monitor-admin.test.mjs",
+        "test:tool-usage": "node --test tests/tool-usage.test.mjs",
         "update:submodules": "git submodule update --remote --merge && echo submodules updated — rebuild native binaries if Rust code changed"
     },
     "dependencies": {

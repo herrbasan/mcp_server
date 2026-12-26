@@ -89,13 +89,18 @@ export function relevanceFloor() {
     return RELEVANCE_FLOOR;
 }
 
-export function formatSearchTiming(timing) {
+export function serializeSearchTiming(timing) {
     const { totalMs, embedMs, searchMs, rerankMs } = timing;
+    const tookMs = Number(totalMs.toFixed(1));
     const parts = [];
     if (Number.isFinite(embedMs)) parts.push(`embed ${embedMs.toFixed(1)}ms`);
     if (Number.isFinite(searchMs)) parts.push(`nvdb ${searchMs.toFixed(1)}ms`);
     if (Number.isFinite(rerankMs)) parts.push(`rerank ${rerankMs.toFixed(1)}ms`);
-    return `took: ${totalMs.toFixed(1)}ms${parts.length ? ` (${parts.join(', ')})` : ''}`;
+    return { tookMs, text: `took: ${tookMs.toFixed(1)}ms${parts.length ? ` (${parts.join(', ')})` : ''}` };
+}
+
+export function formatSearchTiming(timing) {
+    return serializeSearchTiming(timing).text;
 }
 
 export function searchRequestInfo(search = null, query = null) {
@@ -125,7 +130,7 @@ export function describeRejection(assessment, rows, label = 'matches') {
     return `No relevant ${label} (best rerank score ${best} < floor ${floor}; ${rows.length} candidate(s) rejected).`;
 }
 
-function buildCollectionConfig(name) {
+export function buildCollectionConfig(name) {
     const base = {
         store_excerpt: true,
         vector_lane: {
@@ -135,7 +140,8 @@ function buildCollectionConfig(name) {
             flat_search_cutoff: 50000,
         },
     };
-    if (name === 'memory') {
+    // Per-owner memory banks use `memory_<owner>` (memory agent, multi-user).
+    if (name === 'memory' || name.startsWith('memory_')) {
         base.promoted_fields = [{ name: 'category', field_type: 'String' }];
     }
     return base;
@@ -454,13 +460,15 @@ export async function vdb_search(args, context) {
     pr.done('Search complete');
 
     const assessment = assessRelevance(results, { rerankActive: info.rerankActive, floor: info.floor });
+    const timing = serializeSearchTiming(results.timing);
     if (assessment.rejected) {
         return {
             content: [{
                 type: 'text',
-                text: `mode: ${info.mode} | ${formatSearchTiming(results.timing)}\n${describeRejection(assessment, results, 'vdb matches')}\n\nRaw results:\n${JSON.stringify(results, null, 2)}`,
+                text: `mode: ${info.mode} | ${timing.text}\n${describeRejection(assessment, results, 'vdb matches')}\n\nRaw results:\n${JSON.stringify(results, null, 2)}`,
             }],
             isError: false,
+            tookMs: timing.tookMs,
         };
     }
 
@@ -480,9 +488,10 @@ export async function vdb_search(args, context) {
     return {
         content: [{
             type: 'text',
-            text: `mode: ${info.mode} | ${formatSearchTiming(results.timing)}\nFound ${results.length} match(es):\n\n${formatted || 'No matches.'}`,
+            text: `mode: ${info.mode} | ${timing.text}\nFound ${results.length} match(es):\n\n${formatted || 'No matches.'}`,
         }],
         isError: false,
+        tookMs: timing.tookMs,
     };
 }
 

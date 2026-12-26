@@ -8,14 +8,16 @@
   "gateway": {
     "wsUrl": "ws://localhost:3400/v1/realtime",
     "httpUrl": "http://localhost:3400",
-    "accessKey": "someKey33!!"
+    "accessKey": "someKey33!!",
+    "embedModel": null
   },
   "ndb": {
     "serviceUrl": "http://127.0.0.1:8323",
     "dbs": {
       "memories": "memories",
       "notepad": "notepad",
-      "codereview": "codereview"
+      "codereview": "codereview",
+      "tool_usage": "tool_usage"
     }
   },
   "nMediaUrl": "http://localhost:3500",
@@ -36,10 +38,31 @@
     "usage-monitor": {
       "intervalMinutes": 10,
       "autoStart": true,
-      "geminiAccount": "david@raum.com"
+      "geminiAccount": "david@raum.com",
+      "gemini": {
+        "source": "gcp",
+        "credentialsPath": "D:\\DEV\\mcp_server\\.secrets\\usage-monitor-gcp.json",
+        "monthlyLimit": 150,
+        "currency": "EUR",
+        "rateLimits": true,
+        "billingExport": {
+          "table": "gen-lang-client-0971375197.billing_export.gcp_billing_export_v1_006AEA_118D48_45965D",
+          "serviceDescriptions": ["Gemini API", "Generative Language API"],
+          "basis": "gross"
+        }
+      },
+      "openai": {
+        "source": "api",
+        "monthlyLimit": 100
+      },
+      "anthropic": {
+        "source": "browser",
+        "monthlyLimit": 50
+      }
     },
     "memory": {
-      "maxMemoryChars": 6000
+      "maxMemoryChars": 6000,
+      "defaultOwner": "herrbasan"
     },
     "research": {
       "maxPages": 10,
@@ -70,7 +93,6 @@
     "print": {
       "folder": "prints",
       "maxPages": 100,
-      "inlinePreviewLimit": 8,
       "previewWidth": 1240,
       "previewTimeoutMs": 120000,
       "chromeGapMm": 8,
@@ -81,7 +103,7 @@
       "parentOrigins": ["http://localhost:8080", "http://192.168.0.100:8080", "https://nport.raum.com", "https://192.168.0.100"]
     },
     "nconvert": {
-      "serviceUrl": "http://127.0.0.1:3300",
+      "serviceUrl": "http://127.0.0.1:3520",
       "folder": "ingest",
       "maxInputMb": 4096,
       "maxExpandedMb": 4096,
@@ -125,6 +147,11 @@
       "localwebUrl": "http://192.168.0.100:4445",
       "npmUrl": "http://192.168.0.100:9333"
     },
+    "tool-usage": {
+      "maxQueue": 10000,
+      "retentionDays": 30,
+      "maintenanceIntervalMinutes": 60
+    },
     "agents": {
       "disabled": false
     },
@@ -150,6 +177,15 @@
         "scoreFloor": 0.15,
         "jitterCeiling": 0.80,
         "seed": null
+      }
+    },
+    "workspace": {
+      "mounts": {
+        "dev": {
+          "root": "D:\\DEV",
+          "readOnly": true,
+          "indexed": false
+        }
       }
     },
     "storage": {

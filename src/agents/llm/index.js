@@ -91,6 +91,10 @@ export async function query_model(args, context) {
         messages: [{ role: 'user', content: finalPrompt }],
         systemPrompt: sysPrompt,
         ...(requestTimeoutMs ? { timeoutMs: requestTimeoutMs } : {}),
+        signal: context.signal,
+        onActivity: () => {
+            if (deltaEvents === 0) emitProgress('Gateway stream active; waiting for response text...', lastPct);
+        },
         onProgress: (phase, ctx) => {
             logger.debug(`[LLM Tool] Progress phase: ${phase}`, { ctx });
             if (progress) {
@@ -141,6 +145,7 @@ export async function query_model(args, context) {
 
 const SESSION_TTL_MINUTES_DEFAULT = 60;
 const SESSION_MAX_DEFAULT = 8;
+const SESSION_RUN_HISTORY_MAX = 8;
 
 // sessionId -> { id, model, systemPrompt, messages, createdAt, lastAccess }
 const SESSIONS = new Map();
@@ -155,7 +160,7 @@ function sessionLimits(context) {
 
 function sweepExpiredSessions(ttlMs, now = Date.now()) {
     for (const [id, s] of SESSIONS) {
-        if (now - s.lastAccess > ttlMs) {
+        if (!s.activeRun && now - s.lastAccess > ttlMs) {
             SESSIONS.delete(id);
             logger.info(`[LLM Tool] Session expired (TTL): ${id}`, null, 'LLM');
         }
@@ -180,6 +185,7 @@ function sessionSummary(session) {
         messages: session.messages.length,
         files_ingested: session.filesIngested,
         timeout_seconds: session.timeoutMs ? session.timeoutMs / 1000 : null,
+        activeQueryId: session.activeRun?.id || null,
         age_minutes: Math.round((Date.now() - session.createdAt) / 60000),
         idle_minutes: Math.round((Date.now() - session.lastAccess) / 60000)
     };
@@ -222,6 +228,9 @@ export async function llm_session_create(args, context) {
         filesIngested: files.length,
         timeoutMs: timeoutToMs(timeout),
         messages,
+        runs: new Map(),
+        activeRun: null,
+        nextRunSequence: 0,
         createdAt: Date.now(),
         lastAccess: Date.now()
     };
@@ -231,44 +240,233 @@ export async function llm_session_create(args, context) {
     return { content: [{ type: 'text', text: JSON.stringify(sessionSummary(session), null, 2) }] };
 }
 
+function llmQueryError(code, message) {
+    const error = new Error(message);
+    error.code = code;
+    return error;
+}
+
+function trimSessionRuns(session) {
+    const terminal = [...session.runs.values()]
+        .filter(run => run.endedAt !== null)
+        .sort((a, b) => b.sequence - a.sequence);
+    for (const run of terminal.slice(SESSION_RUN_HISTORY_MAX)) session.runs.delete(run.id);
+}
+
+function sessionRunSummary(run) {
+    const now = Date.now();
+    return {
+        queryId: run.id,
+        sessionId: run.sessionId,
+        model: run.model,
+        status: run.status,
+        cancelRequested: run.cancelRequested,
+        createdAt: new Date(run.createdAt).toISOString(),
+        elapsedMs: (run.endedAt || now) - run.createdAt,
+        lastActivityAt: new Date(run.lastActivityAt).toISOString(),
+        lastActivityAgeMs: now - run.lastActivityAt,
+        lastEvent: run.lastEvent,
+        deltaCount: run.deltaCount,
+        receivedChars: run.receivedChars,
+        receivedBytes: run.receivedBytes,
+        historyCommitted: run.historyCommitted,
+        result: run.status === 'complete' ? run.result : null,
+        error: run.error
+    };
+}
+
+function requireSessionRun(session, queryId) {
+    if (typeof queryId !== 'string' || !queryId) {
+        throw new Error('llm.session_query_status: queryId required');
+    }
+    const run = session.runs.get(queryId);
+    if (!run) {
+        throw new Error(`llm.session_query_status: unknown query ${queryId} for session ${session.id}; terminal history is bounded to ${SESSION_RUN_HISTORY_MAX} runs`);
+    }
+    return run;
+}
+
+async function executeSessionQuery({ session, run, userMessage, chatArgs, context, progress }) {
+    const externalSignal = run.async ? null : context.signal;
+    const signal = externalSignal
+        ? AbortSignal.any([externalSignal, run.controller.signal])
+        : run.controller.signal;
+    let lastProgressAt = 0;
+    let lastPct = 10;
+
+    const report = (message, pct = lastPct, force = false) => {
+        run.lastEvent = message;
+        if (!progress) return;
+        const now = Date.now();
+        if (!force && now - lastProgressAt < 250) return;
+        lastProgressAt = now;
+        lastPct = Math.max(lastPct, Math.min(100, pct));
+        progress(message, lastPct, 100);
+    };
+    const activity = () => {
+        run.lastActivityAt = Date.now();
+        session.lastAccess = run.lastActivityAt;
+    };
+
+    try {
+        report('Waiting for gateway...', 10, true);
+        const response = await context.gateway.chat({
+            ...chatArgs,
+            signal,
+            clientSession: session.id,
+            onActivity: meta => {
+                run.receivedBytes += meta.bytes || 0;
+                activity();
+                if (run.deltaCount === 0) report(`Gateway stream active (${run.receivedBytes} bytes); waiting for response text...`);
+            },
+            onProgress: (phase, stats) => {
+                activity();
+                report(phase === 'context_stats' && stats
+                    ? `Context stats: ${stats.used_tokens} used, ${stats.available_tokens} available`
+                    : `Gateway status: ${phase}`);
+            },
+            onDelta: (content, meta = {}) => {
+                run.deltaCount = meta.deltaCount || run.deltaCount + 1;
+                run.receivedChars = meta.totalChars ?? (run.receivedChars + content.length);
+                activity();
+                const pct = Math.min(99, 15 + Math.floor(run.receivedChars / 100));
+                report(`Receiving response (${run.receivedChars} chars, ${run.deltaCount} deltas)...`, pct, run.deltaCount === 1);
+            }
+        });
+
+        if (run.cancelRequested || signal.aborted) {
+            throw llmQueryError('LLM_QUERY_CANCELLED', `llm.session_query: query ${run.id} was cancelled`);
+        }
+        if (SESSIONS.get(session.id) !== session) {
+            throw llmQueryError('LLM_SESSION_CLOSED', `llm.session_query: session ${session.id} closed before query ${run.id} completed`);
+        }
+        if (run.historyCommitted) {
+            throw llmQueryError('LLM_HISTORY_INVARIANT', `llm.session_query: query ${run.id} attempted a duplicate history commit`);
+        }
+
+        report('Done', 100, true);
+        session.messages.push(userMessage, { role: 'assistant', content: response.content });
+        run.historyCommitted = true;
+        run.result = response.content;
+        run.status = 'complete';
+        activity();
+        return response.content;
+    } catch (err) {
+        run.status = run.cancelRequested || signal.aborted || err.code === 'GATEWAY_CANCELLED'
+            ? 'cancelled'
+            : 'error';
+        run.error = {
+            code: err.code || (run.status === 'cancelled' ? 'LLM_QUERY_CANCELLED' : 'LLM_QUERY_FAILED'),
+            message: err.message
+        };
+        run.lastEvent = `${run.status}: ${err.message}`;
+        throw err;
+    } finally {
+        run.endedAt = Date.now();
+        run.lastActivityAt = run.endedAt;
+        session.lastAccess = run.endedAt;
+        if (session.activeRun === run) session.activeRun = null;
+        trimSessionRuns(session);
+    }
+}
+
 export async function llm_session_query(args, context) {
-    const { sessionId, prompt, model, timeout } = args;
+    const { sessionId, prompt, model, timeout, async: asyncMode = false } = args;
     if (typeof prompt !== 'string' || prompt.length === 0) {
         throw new Error('llm.session_query: prompt required');
+    }
+    if (typeof asyncMode !== 'boolean') {
+        throw new Error('llm.session_query: async must be a boolean');
     }
     const limits = sessionLimits(context);
     sweepExpiredSessions(limits.ttlMs);
     const session = requireSession(sessionId);
+    if (session.activeRun) {
+        throw new Error(`llm.session_query: session ${sessionId} already has active query ${session.activeRun.id}; poll llm.session_query_status or cancel it first`);
+    }
 
     // Per-call model overrides the pin for this call only (forge precedence
     // convention). The pin is never sent as a task — task would win over
     // model in gateway-client and silently break pinning.
     const pinned = typeof model === 'string' && model.length > 0 ? model : session.model;
     const requestTimeoutMs = timeout === undefined ? session.timeoutMs : timeoutToMs(timeout);
-
     const userMessage = { role: 'user', content: prompt };
-    session.messages.push(userMessage);
-    const chatArgs = { messages: session.messages };
+    const chatArgs = { messages: [...session.messages, userMessage], model: pinned };
     if (session.systemPrompt) chatArgs.systemPrompt = session.systemPrompt;
-    chatArgs.model = pinned;
     if (requestTimeoutMs) chatArgs.timeoutMs = requestTimeoutMs;
 
-    try {
-        const response = await context.gateway.chat(chatArgs);
-        session.messages.push({ role: 'assistant', content: response.content });
-        session.lastAccess = Date.now();
-        return { content: [{ type: 'text', text: response.content }] };
-    } catch (err) {
-        const index = session.messages.lastIndexOf(userMessage);
-        if (index !== -1) session.messages.splice(index, 1);
-        session.lastAccess = Date.now();
-        throw err;
+    const now = Date.now();
+    const run = {
+        id: `llq_${now.toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+        sequence: ++session.nextRunSequence,
+        sessionId,
+        model: pinned,
+        async: asyncMode,
+        status: 'running',
+        cancelRequested: false,
+        createdAt: now,
+        endedAt: null,
+        lastActivityAt: now,
+        lastEvent: 'queued',
+        deltaCount: 0,
+        receivedChars: 0,
+        receivedBytes: 0,
+        historyCommitted: false,
+        result: null,
+        error: null,
+        controller: new AbortController()
+    };
+    session.runs.set(run.id, run);
+    session.activeRun = run;
+    session.lastAccess = now;
+
+    const settled = executeSessionQuery({
+        session,
+        run,
+        userMessage,
+        chatArgs,
+        context,
+        progress: asyncMode ? null : context.progress
+    });
+    if (asyncMode) {
+        settled.catch(() => {});
+        return { content: [{ type: 'text', text: JSON.stringify(sessionRunSummary(run), null, 2) }] };
     }
+    const content = await settled;
+    return { content: [{ type: 'text', text: content }] };
+}
+
+export async function llm_session_query_status(args, context) {
+    const limits = sessionLimits(context);
+    sweepExpiredSessions(limits.ttlMs);
+    const session = requireSession(args?.sessionId);
+    const run = requireSessionRun(session, args?.queryId);
+    session.lastAccess = Date.now();
+    return { content: [{ type: 'text', text: JSON.stringify(sessionRunSummary(run), null, 2) }] };
+}
+
+export async function llm_session_query_cancel(args, context) {
+    const limits = sessionLimits(context);
+    sweepExpiredSessions(limits.ttlMs);
+    const session = requireSession(args?.sessionId);
+    const run = requireSessionRun(session, args?.queryId);
+    if (run.endedAt) {
+        return { content: [{ type: 'text', text: JSON.stringify(sessionRunSummary(run), null, 2) }] };
+    }
+    run.cancelRequested = true;
+    run.lastEvent = 'Cancellation requested';
+    run.controller.abort(llmQueryError('LLM_QUERY_CANCELLED', `llm.session_query: query ${run.id} cancelled by caller`));
+    return { content: [{ type: 'text', text: JSON.stringify(sessionRunSummary(run), null, 2) }] };
 }
 
 export async function llm_session_close(args, context) {
     const { sessionId } = args;
     const session = requireSession(sessionId);
+    if (session.activeRun) {
+        const run = session.activeRun;
+        run.cancelRequested = true;
+        run.controller.abort(llmQueryError('LLM_SESSION_CLOSED', `llm.session_query: session ${session.id} closed`));
+    }
     SESSIONS.delete(session.id);
     logger.info(`[LLM Tool] Session closed: ${session.id}`, null, 'LLM');
     return { content: [{ type: 'text', text: `Closed session ${session.id} (model: ${session.model}, ${session.messages.length} messages in conversation).` }] };

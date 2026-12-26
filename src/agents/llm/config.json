@@ -11,7 +11,7 @@
                     "prompt": { "type": "string" },
                     "files": { "type": "array", "items": { "type": "string" } },
                     "systemPrompt": { "type": "string", "description": "Optional system prompt. Overrides the default assistant prompt." },
-                    "timeout": { "type": "number", "description": "Optional request timeout in seconds, >0 and ≤600" }
+                    "timeout": { "type": "number", "description": "Optional total Gateway deadline in seconds, >0 and ≤600. A separate 120s no-data inactivity guard applies. The workshop MCP caller still times out synchronous calls after about 120s." }
                 },
                 "required": ["prompt"]
             }
@@ -25,23 +25,48 @@
                     "model": { "type": "string", "description": "Chat model to pin (e.g. a cheap long-context model). Validated against the Gateway at create time." },
                     "files": { "type": "array", "items": { "type": "string" }, "description": "Absolute paths to ingest into the session context" },
                     "systemPrompt": { "type": "string", "description": "Optional system prompt for the session" },
-                    "timeout": { "type": "number", "description": "Default query timeout in seconds for this session, >0 and ≤600" }
+                    "timeout": { "type": "number", "description": "Default total Gateway query deadline in seconds for this session, >0 and ≤600; separate 120s no-data inactivity guard applies" }
                 },
                 "required": ["model"]
             }
         },
         {
             "name": "llm_session_query",
-            "description": "Query a pinned-model session — the model retains all prior context (ingested files + earlier turns). Optional per-call model overrides the pin for this call only.",
+            "description": "Query a pinned-model session — the model retains all prior context (ingested files + earlier turns). Optional per-call model overrides the pin for this call only. Synchronous MCP callers have their own tools/call deadline (workshop: about 120s); use async:true for long requests, then poll llm.session_query_status.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "sessionId": { "type": "string", "description": "From llm_session_create" },
                     "prompt": { "type": "string" },
                     "model": { "type": "string", "description": "Optional per-call model override (does not change the session pin)" },
-                    "timeout": { "type": "number", "description": "Optional per-call timeout in seconds, >0 and ≤600; overrides the session default" }
+                    "timeout": { "type": "number", "description": "Optional per-call total Gateway deadline in seconds, >0 and ≤600; overrides the session default. A separate 120s no-data inactivity guard applies. Does not extend the MCP caller deadline; use async:true for that." },
+                    "async": { "type": "boolean", "description": "Return a queryId immediately instead of waiting. Poll llm.session_query_status; cancel with llm.session_query_cancel. One active query per session." }
                 },
                 "required": ["sessionId", "prompt"]
+            }
+        },
+        {
+            "name": "llm_session_query_status",
+            "description": "Poll an LLM session query by sessionId and queryId. Returns running/complete/error/cancelled, elapsed and last-activity timing, bytes/chars/deltas, terminal result or coded error, and historyCommitted. Retains the latest 8 terminal runs per session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sessionId": { "type": "string", "description": "From llm.session_create" },
+                    "queryId": { "type": "string", "description": "From llm.session_query with async:true" }
+                },
+                "required": ["sessionId", "queryId"]
+            }
+        },
+        {
+            "name": "llm_session_query_cancel",
+            "description": "Cancel an active session query and abort its Gateway/provider request. Late completion cannot commit history. Polling an already-terminal query returns its unchanged terminal status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sessionId": { "type": "string", "description": "From llm.session_create" },
+                    "queryId": { "type": "string", "description": "Active query to cancel" }
+                },
+                "required": ["sessionId", "queryId"]
             }
         },
         {

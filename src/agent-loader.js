@@ -2,9 +2,72 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { getLogger } from './utils/logger.js';
+import { TOOL_USAGE_STATS_TOOL } from './lib/tool-usage.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const logger = getLogger();
+
+export function createToolCallRouter(routeMap, globalContext) {
+    return async function routeToolCall(name, args, requestContext) {
+        const route = routeMap.get(name);
+        if (!route) {
+            return {
+                content: [{ type: "text", text: `Tool ${name} not found.` }],
+                isError: true
+            };
+        }
+
+        const localScopeCtx = {
+            ...requestContext,
+            prompts: requestContext.prompts.get(route.agentName) || {}
+        };
+
+        // Log args without echoing large content strings — logging full content
+        // bloats the log and can noticeably slow large storage/memory writes.
+        const argsSummary = {};
+        for (const [k, v] of Object.entries(args || {})) {
+            if (typeof v === 'string' && v.length > 200) {
+                argsSummary[k] = `[string ${v.length} chars]`;
+            } else {
+                argsSummary[k] = v;
+            }
+        }
+        logger.info(`Executing tool ${name}...`, { args: argsSummary }, `Agent:${route.agentName}`);
+
+        const startedAt = performance.now();
+        const recordCompletion = (ok, error = null) => {
+            if (name === TOOL_USAGE_STATS_TOOL) return;
+            const recorder = requestContext.toolUsageRecorder || globalContext.toolUsageRecorder;
+            if (!recorder) return;
+            const metadata = requestContext.toolUsage || {};
+            recorder.record({
+                tool: name,
+                ok,
+                duration_ms: performance.now() - startedAt,
+                client: metadata.client ?? null,
+                session: metadata.session ?? null,
+                error,
+            });
+        };
+
+        try {
+            const result = await route.handler(args, localScopeCtx);
+            logger.info(`Tool ${name} completed successfully`, null, `Agent:${route.agentName}`);
+            const error = result?.isError
+                ? result.content?.map(item => item.text || '').join('\n') || 'Tool returned isError'
+                : null;
+            recordCompletion(result?.isError !== true, error);
+            return result;
+        } catch (err) {
+            logger.error(`Error in ${name}:`, err, null, `Agent:${route.agentName}`);
+            recordCompletion(false, err);
+            return {
+                content: [{ type: "text", text: `Error: ${err.message}` }],
+                isError: true
+            };
+        }
+    };
+}
 
 export async function loadAgents(globalContext) {
     const agentsDir = path.join(__dirname, 'agents');
@@ -158,45 +221,7 @@ export async function loadAgents(globalContext) {
     return {
         tools: allTools,
         adminTools,
-        async routeToolCall(name, args, requestContext) {
-            const route = routeMap.get(name);
-            if (!route) {
-                return {
-                    content: [{ type: "text", text: `Tool ${name} not found.` }],
-                    isError: true
-                };
-            }
-            
-            // Re-scope the request context prompts to this agent's prompts
-            const localScopeCtx = {
-                ...requestContext,
-                prompts: requestContext.prompts.get(route.agentName) || {}
-            };
-
-            // Log args without echoing large content strings — logging full content
-            // bloats the log and can noticeably slow large storage/memory writes.
-            const argsSummary = {};
-            for (const [k, v] of Object.entries(args || {})) {
-                if (typeof v === 'string' && v.length > 200) {
-                    argsSummary[k] = `[string ${v.length} chars]`;
-                } else {
-                    argsSummary[k] = v;
-                }
-            }
-            logger.info(`Executing tool ${name}...`, { args: argsSummary }, `Agent:${route.agentName}`);
-
-            try {
-                const result = await route.handler(args, localScopeCtx);
-                logger.info(`Tool ${name} completed successfully`, null, `Agent:${route.agentName}`);
-                return result;
-            } catch (err) {
-                logger.error(`Error in ${name}:`, err, null, `Agent:${route.agentName}`);
-                return {
-                    content: [{ type: "text", text: `Error: ${err.message}` }],
-                    isError: true
-                };
-            }
-        },
+        routeToolCall: createToolCallRouter(routeMap, globalContext),
         async shutdownAll() {
             for (const config of activeAgents.reverse()) { // Reverse order for shutdown
                 const folder = config._folder;
@@ -210,6 +235,14 @@ export async function loadAgents(globalContext) {
                     }
                 } catch (e) {
                     logger.warn(`Error shutting down agent ${config.agent}: ${e.message}`, null, 'Loader');
+                }
+            }
+            if (globalContext.toolUsageRecorder) {
+                try {
+                    await globalContext.toolUsageRecorder.close();
+                    logger.info('Tool usage recorder drained', null, 'Loader');
+                } catch (e) {
+                    logger.error('Failed to drain tool usage recorder', e, null, 'Loader');
                 }
             }
             logger.info('All agents shut down', null, 'Loader');

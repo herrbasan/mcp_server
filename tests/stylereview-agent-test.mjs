@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { init, stylereview_review } from '../src/agents/stylereview/index.js';
 
 let critiqueRequest;
@@ -16,6 +17,25 @@ await init({
         }
     }
 });
+
+// Issue #80: the loaded registry must recognize every NUI tag used by these examples.
+for (const example of ['media-library', 'knowledge-base']) {
+    const target = fileURLToPath(new URL(`../src/nui_wc2/examples/${example}/index.html`, import.meta.url));
+    const result = await stylereview_review({
+        target,
+        viewports: [{ name: 'desktop', width: 1440, height: 900 }],
+        tier0Only: true
+    });
+    assert.equal(result.isError, false);
+    const nui = JSON.parse(result.content[0].text).viewports[0].metrics.nui;
+    assert.ok(nui.catalogCount > 0, `${example} uses the loaded NUI registry`);
+    assert.ok(nui.tagsUsed.length > 0, `${example} exercises NUI components`);
+    assert.deepEqual(nui.unknownTags, [], `${example} has no unknown NUI tags`);
+    if (example === 'media-library') {
+        assert.ok(nui.tagsUsed.includes('nui-form-row'), 'media-library exercises nui-form-row');
+    }
+    console.log(`[pass] ${example} loaded-registry unknownTags audit OK`);
+}
 
 // 1. Live /nconvert UI (Tier-0 + mock LLM)
 const resHtml = await stylereview_review({

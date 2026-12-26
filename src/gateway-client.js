@@ -3,6 +3,26 @@ import { getLogger } from './utils/logger.js';
 
 const logger = getLogger();
 
+function gatewayError(code, message, cause) {
+    const error = new Error(message);
+    error.code = code;
+    if (cause !== undefined) error.cause = cause;
+    return error;
+}
+
+function callerCancellation(signal, cause) {
+    const reason = signal?.reason;
+    const detail = reason?.message || (typeof reason === 'string' ? reason : 'caller cancelled the request');
+    return gatewayError('GATEWAY_CANCELLED', `Gateway chat cancelled by caller: ${detail}`, cause);
+}
+
+function internalAbortReason(controller, cause) {
+    const reason = controller.signal.reason;
+    if (reason?.code) return reason;
+    const detail = reason?.message || cause?.message || 'request aborted';
+    return gatewayError('GATEWAY_ABORTED', `Gateway chat aborted: ${detail}`, cause);
+}
+
 // Identity on every gateway call. The gateway attaches these headers to its
 // failure and warning lines (LLM-Gateway src/utils/client-identity.js) — after
 // the 2026-10 context-window bursts, an anonymous "node @ 192.168.0.100" was
@@ -53,7 +73,7 @@ export function createGatewayClient(_wsUrl, httpUrl, accessKey, embedClient) {
         return text.length > maxLength ? `${text.slice(0, maxLength)}... [${text.length} chars]` : text;
     }
 
-    async function chat({ task, model, messages, systemPrompt, maxTokens, temperature, responseFormat, schema, enableThinking, reasoningEffort, onDelta, onProgress, stream = true, tools, timeoutMs, signal: externalSignal, clientSession }) {
+    async function chat({ task, model, messages, systemPrompt, maxTokens, temperature, responseFormat, schema, enableThinking, reasoningEffort, onDelta, onProgress, onActivity, stream = true, tools, timeoutMs, stallTimeoutMs = 120 * 1000, signal: externalSignal, clientSession }) {
         const fullMessages = systemPrompt
             ? [{ role: 'system', content: systemPrompt }, ...messages]
             : messages;
@@ -61,7 +81,7 @@ export function createGatewayClient(_wsUrl, httpUrl, accessKey, embedClient) {
         // A caller that has already aborted should not build a request body, log a
         // POST, or arm timers for a call that is dead on arrival.
         if (externalSignal?.aborted) {
-            throw new Error('Gateway chat aborted before it started (caller signal already aborted)');
+            throw callerCancellation(externalSignal);
         }
 
         // Non-streaming mode (callers that explicitly need one JSON response):
@@ -102,7 +122,10 @@ export function createGatewayClient(_wsUrl, httpUrl, accessKey, embedClient) {
                 ? AbortSignal.any([externalSignal, controller.signal])
                 : controller.signal;
             const timer = timeoutMs != null
-                ? setTimeout(() => controller.abort(new Error(`Gateway chat timed out after ${timeoutMs}ms (non-streaming)`)), timeoutMs)
+                ? setTimeout(() => controller.abort(gatewayError(
+                    'GATEWAY_TIMEOUT',
+                    `Gateway chat timed out after ${timeoutMs}ms (non-streaming total deadline)`
+                )), timeoutMs)
                 : null;
             try {
                 const res = await fetch(`${baseUrl}/v1/chat/completions`, {
@@ -130,10 +153,12 @@ export function createGatewayClient(_wsUrl, httpUrl, accessKey, embedClient) {
                     usage: data.usage ?? null
                 };
             } catch (err) {
+                if (externalSignal?.aborted) throw callerCancellation(externalSignal, err);
+                if (controller.signal.aborted) throw internalAbortReason(controller, err);
                 if (err instanceof TypeError) {
-                    throw new Error(`Gateway connection failed: ${err.message}`);
+                    throw gatewayError('GATEWAY_CONNECTION', `Gateway connection failed: ${err.message}`, err);
                 }
-                throw err; // gateway error / timeout abort / parse failure — all loud
+                throw err; // gateway error / parse failure — all loud
             } finally {
                 if (timer) clearTimeout(timer);
             }
@@ -166,7 +191,7 @@ export function createGatewayClient(_wsUrl, httpUrl, accessKey, embedClient) {
         const controller = new AbortController();
         // Composed, as in the non-streaming path above: an external abort must
         // actually cut the upstream stream rather than leave it generating into a
-        // socket nobody reads. The internal controller still owns the stall guard.
+        // socket nobody reads. The internal controller owns both deadline guards.
         const callSignal = externalSignal
             ? AbortSignal.any([externalSignal, controller.signal])
             : controller.signal;
@@ -176,21 +201,23 @@ export function createGatewayClient(_wsUrl, httpUrl, accessKey, embedClient) {
         let finishReason = null;
         let usage = null;
 
-        // A stream that produces no bytes for STALL_TIMEOUT_MS is hung, not
-        // generating. Without this guard a stalled gateway call never resolves
-        // and wedges callers that hold a lock across the call — the dreaming
-        // pipeline sets isRunning=true and only clears it in `finally`, so a
-        // hang there blocks every future dream with no trace. Abort loudly; the
-        // caller observes an AbortError. (Hard-char-limit is a separate guard;
-        // this is the time-based one that was missing.)
-        const STALL_TIMEOUT_MS = 120 * 1000;
-        const armStallTimer = () => setTimeout(() => {
+        // Total runtime and inactivity are independent deadlines. Any received
+        // bytes refresh only the inactivity timer; neither provider output nor
+        // heartbeats can extend the caller's total timeoutMs budget.
+        const STALL_TIMEOUT_MS = stallTimeoutMs;
+        const stallTimer = setTimeout(() => {
             logger.warn(`[Gateway] Stream stalled — no data for ${STALL_TIMEOUT_MS / 1000}s; aborting`, null, 'Gateway');
-            response.cancelled = true;
-            response.stalled = true;
-            controller.abort(new Error('Gateway stream stalled (no data for 120s)'));
+            controller.abort(gatewayError(
+                'GATEWAY_STALLED',
+                `Gateway stream stalled: no data for ${STALL_TIMEOUT_MS / 1000}s`
+            ));
         }, STALL_TIMEOUT_MS);
-        let stallTimer = armStallTimer();
+        const totalTimer = timeoutMs != null
+            ? setTimeout(() => controller.abort(gatewayError(
+                'GATEWAY_TIMEOUT',
+                `Gateway chat timed out after ${timeoutMs}ms (streaming total deadline)`
+            )), timeoutMs)
+            : null;
 
         const hardLimit = maxTokens ? Math.floor(maxTokens * 4.5) : null;
         let deltaCount = 0;
@@ -199,6 +226,7 @@ export function createGatewayClient(_wsUrl, httpUrl, accessKey, embedClient) {
         let lastProgressLog = 0;
         let contextReported = false;
 
+        try {
         let res;
         try {
             res = await fetch(`${baseUrl}/v1/chat/completions`, {
@@ -208,12 +236,9 @@ export function createGatewayClient(_wsUrl, httpUrl, accessKey, embedClient) {
                 signal: callSignal
             });
         } catch (err) {
-            // Distinguish a caller-driven abort from a transport failure: the former
-            // is expected (a cancelled tool) and should not read as a gateway fault.
-            if (externalSignal?.aborted) {
-                throw new Error(`Gateway chat aborted by the caller — ${err.message}`);
-            }
-            throw new Error(`Gateway connection failed: ${err.message}`);
+            if (externalSignal?.aborted) throw callerCancellation(externalSignal, err);
+            if (controller.signal.aborted) throw internalAbortReason(controller, err);
+            throw gatewayError('GATEWAY_CONNECTION', `Gateway connection failed: ${err.message}`, err);
         }
 
         if (!res.ok) {
@@ -236,6 +261,13 @@ export function createGatewayClient(_wsUrl, httpUrl, accessKey, embedClient) {
                 const { done, value } = await reader.read();
                 if (done) break;
                 stallTimer.refresh(); // any bytes mean the stream is alive, not hung
+                if (onActivity) {
+                    onActivity({
+                        type: 'bytes',
+                        bytes: value.byteLength,
+                        elapsedMs: Date.now() - startedAt
+                    });
+                }
 
                 buffer += decoder.decode(value, { stream: true });
                 const lines = buffer.split('\n');
@@ -256,9 +288,10 @@ export function createGatewayClient(_wsUrl, httpUrl, accessKey, embedClient) {
 
                     if (chunk.error) {
                         const message = chunk.error.message || JSON.stringify(chunk.error);
-                        const err = new Error(`Gateway stream error: ${message}`);
-                        err.code = chunk.error.code;
-                        throw err;
+                        throw gatewayError(
+                            chunk.error.code || 'GATEWAY_PROVIDER_ERROR',
+                            `Gateway stream error: ${message}`
+                        );
                     }
 
                     // Gateway context telemetry rides the finish_reason chunk.
@@ -323,25 +356,22 @@ export function createGatewayClient(_wsUrl, httpUrl, accessKey, embedClient) {
                     }
 
                     if (hardLimit && totalChars > hardLimit) {
-                        logger.warn(`[Gateway] Hard CHAR limit exceeded: ${totalChars} chars > ${hardLimit}. Aborting...`);
-                        response.cancelled = true;
-                        controller.abort();
+                        const message = `Gateway stream exceeded hard character limit: ${totalChars} chars > ${hardLimit}`;
+                        logger.warn(`[Gateway] ${message}. Aborting...`);
+                        controller.abort(gatewayError('GATEWAY_CHAR_LIMIT', message));
                     }
                 }
             }
         } catch (err) {
-            if (err.name === 'AbortError' && response.cancelled) {
-                // Self-inflicted abort (hard-char-limit or stall timeout) —
-                // fall through to resolve below with whatever accumulated.
-            } else {
-                throw err;
-            }
-        } finally {
-            clearTimeout(stallTimer);
+            if (externalSignal?.aborted) throw callerCancellation(externalSignal, err);
+            if (controller.signal.aborted) throw internalAbortReason(controller, err);
+            throw err;
         }
 
+        if (externalSignal?.aborted) throw callerCancellation(externalSignal);
+        if (controller.signal.aborted) throw internalAbortReason(controller);
+
         logger.info('[Gateway] chat complete', {
-            cancelled: response.cancelled,
             durationMs: Date.now() - startedAt,
             deltaCount,
             totalChars
@@ -351,6 +381,10 @@ export function createGatewayClient(_wsUrl, httpUrl, accessKey, embedClient) {
         response.finish_reason = finishReason;
         response.usage = usage;
         return response;
+        } finally {
+            clearTimeout(stallTimer);
+            if (totalTimer) clearTimeout(totalTimer);
+        }
     }
 
     return {

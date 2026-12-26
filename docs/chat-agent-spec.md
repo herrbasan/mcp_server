@@ -36,12 +36,12 @@ Wiring:
 
 ### 2.1 Gateway call path
 
-`src/gateway-client.js` `chat()` is SSE-only (`stream: true` hardcoded). Extension: **add a `stream: false` mode** to `chat()` returning `{ content, tool_calls, finish_reason, usage }`. Non-streaming is correct for headless turns (no UI to feed), and the gateway supports it (`docs/LLM_GATEWAY_REST_API.md:141`). The SSE path stays untouched; existing callers unaffected.
+`src/gateway-client.js` `chat()` supports streaming SSE and non-streaming JSON. `chat.send` uses streaming so long reasoning stays alive and stream activity/deltas can be exposed through progress and `chat.status`; `chat.compact(strategy:'summarize')` uses non-streaming JSON. Both enforce `timeoutMs` as a total deadline and retain the streaming 120 s no-data inactivity guard.
 
 Request body sent by the chat agent:
 
 ```json
-{ "model": "<pinned>", "messages": [...], "stream": false }
+{ "model": "<pinned>", "messages": [...], "stream": true }
 ```
 
 - Model pinned via `model`, never `task` — task routing lets the gateway reroute; a session's identity IS its model. (Lesson from forge model routing, 2026-06-28.)
@@ -111,7 +111,7 @@ Message stored-form: role, content, createdAt, plus `tool_calls` / `tool_call_id
 All methods via `agent.action` (compact endpoint), legacy names `chat_*`. `*` = required.
 
 ### `chat.create` — `{ name*, model*, systemPrompt?, timeoutMs? }`
-Creates session. Throws if name exists (no silent reuse). `model` must be a known gateway model ID (verified against `listModels('chat')` at create time — typos fail immediately, not on first send). `timeoutMs` — optional session-scoped per-hop gateway request timeout in ms (positive number); default `null` → config `requestTimeoutMs` (120000). Changeable later via `chat.update` (`timeoutMs: null` resets to the config default).
+Creates session. Throws if name exists (no silent reuse). `model` must be a known gateway model ID (verified against `listModels('chat')` at create time — typos fail immediately, not on first send). `timeoutMs` — optional session-scoped per-hop **total Gateway deadline** in ms (positive number); default `null` → config `requestTimeoutMs` (120000). A separate 120 s no-SSE-bytes inactivity guard applies. Changeable later via `chat.update` (`timeoutMs: null` resets to the config default).
 
 ### `chat.send` — `{ name*, message*, model? }`
 Appends user message, runs the tool loop (§5), appends assistant outcome(s). Returns:
@@ -120,7 +120,7 @@ Appends user message, runs the tool loop (§5), appends assistant outcome(s). Re
   "hops": 2, "usage": { }, "messageCount": 14, "historyBytes": 38211 }
 ```
 Optional `model` override for one send (does NOT re-pin the session; `chat.update` re-pins).
-Gateway request timeout comes from the session (`timeoutMs` field, set at create or via `chat.update`; `null` → config `requestTimeoutMs` 120000). It bounds one gateway round-trip, not the whole tool loop.
+Gateway request timeout comes from the session (`timeoutMs` field, set at create or via `chat.update`; `null` → config `requestTimeoutMs` 120000). It bounds one complete gateway round-trip, not the whole tool loop. Independently, the workshop MCP caller caps the entire synchronous `chat.send` `tools/call` at about 120 s, including every hop; Gateway timeout settings and progress events do not raise that client cap. For long direct generations, `llm.session_query(async:true)` is the async-handle escape hatch.
 
 ### `chat.inject` — `{ name*, messages?[], files?[] }`
 Appends context **without** calling the model. This is the twin-ingest primitive: stuffing N documents via `send` would pay for N DeepSeek replies saying "noted".
@@ -132,7 +132,7 @@ Appends context **without** calling the model. This is the twin-ingest primitive
 All sessions: name, model, messageCount, historyBytes, createdAt, updatedAt.
 
 ### `chat.status` — `{ name? }`
-Live activity of running/last runs from a module-level in-memory registry (`Map<sessionName, { phase, hops, currentTool, startedAt, updatedAt, tokensSoFar, lastEvents }>`), updated inside `chat.send` at the same points as the progress events. `phase`: `queued | waiting-gateway | tool-call | idle | error`. No `name` → all sessions with a registry entry, summary form. With `name` → full detail incl. `lastEvents` (ring buffer, cap 20, entries `{ at, event }`). Unknown name with no entry → `{ name, phase: 'never-run' }` — NOT an error (polling a not-yet-run session is normal). On run completion: `phase:'idle'`, entry kept (last-run summary stays visible). On failure: `phase:'error'` with the error message. Pure in-memory — dies with the process, never persisted, never touches the per-session queue or session files.
+Live activity of running/last runs from a module-level in-memory registry (`Map<sessionName, { phase, hops, currentTool, startedAt, updatedAt, tokensSoFar, deltaCount, receivedChars, receivedBytes, lastEvents }>`), updated inside `chat.send` at the same points as the progress events. `phase`: `queued | waiting-gateway | tool-call | idle | error`. No `name` → all sessions with a registry entry, summary form. With `name` → full detail incl. `lastEvents` (ring buffer, cap 20, entries `{ at, event }`). Unknown name with no entry → `{ name, phase: 'never-run' }` — NOT an error (polling a not-yet-run session is normal). On run completion: `phase:'idle'`, entry kept (last-run summary stays visible). On failure: `phase:'error'` with the error message. Pure in-memory — dies with the process, never persisted, never touches the per-session queue or session files.
 
 ### `chat.history` — `{ name*, lastN? }`
 Stored messages (chronological). `lastN` trims from the tail for large sessions. Full-fidelity by default — callers need the exact wire form to reason about context.
@@ -154,8 +154,9 @@ Summary message stored as `role: "user"`, content prefixed `[context summary]` �
 
 `chat.send` runs the tool loop to completion and returns only the end state — callers are blind during long runs. Three visibility mechanisms (added 2026-09-03):
 
-- **Progress events** — `runSend` creates a reporter via `createProgressReporter(ctx?.progress)` and emits one event per meaningful step (forced past the throttle — hop steps are infrequent):
+- **Progress events** — `runSend` creates a reporter via `createProgressReporter(ctx?.progress)` and emits one event per meaningful step plus throttled stream activity/content deltas:
   - `hop N: waiting for gateway` — before each `GATEWAY.chat` call
+  - `hop N: gateway stream active ...` / `receiving response ...` — SSE activity and content deltas
   - `hop N: executing <method>` — before each tool call (dispatcher method name)
   - `hop N: <method> ok|error (X.Xs)` — after each tool call, with duration
 
@@ -168,7 +169,7 @@ Summary message stored as `role: "user"`, content prefixed `[context summary]` �
 Per hop:
 
 1. Assemble payload: `[{role:'system', content: systemPrompt}, ...messages]`.
-2. POST `/v1/chat/completions` — `stream:false`, `tools:[dispatcherDef]`, pinned `model`.
+2. POST `/v1/chat/completions` — `stream:true`, `tools:[dispatcherDef]`, pinned `model`.
 3. On `finish_reason === 'tool_calls'`: execute each call via `callTool(method, payload)` (the dispatcher form — see below), append assistant message with `tool_calls` + one `tool` message per result **(single atomic write per hop)**, increment hop counter, go to 2.
 4. On `finish_reason === 'stop'`: append assistant message, persist, return reply.
 5. Hop cap exceeded → throw (history remains valid up to last completed hop).
@@ -196,7 +197,7 @@ Everything the compact endpoint exposes — including `chat.*` (recursion), `mem
 
 Config knob `agents.chat.toolsExclude: []` — array of `agent.action` prefixes removed from the advertised catalog (e.g. `["chat.", "forge."]` to defuse recursion for a given deployment). Empty default = advertise all (owner explicitly wants recursion available).
 
-Stall guards from the runner, adapted: request-level **TTFT abort 120 s** (session `timeoutMs` option overrides; see §6 chat.create/chat.update), **stall abort** n/a (non-streaming — no stream to stall; the whole-response timeout is the TTFT timer). One in-flight gateway call per session run (§2.3 queue).
+Deadline and cancellation guards: `timeoutMs` is the total per-hop deadline (default 120 s; session override supported), while the independent streaming inactivity guard aborts after 120 s without any SSE bytes. Bytes refresh only inactivity, not the total deadline. Caller abort propagates through active calls, the retry path, and summarize compaction; a send cancelled while queued never starts. Timeout/cancellation partials reject rather than becoming successful responses. One in-flight gateway call per session run (§2.3 queue).
 
 ## 6. Failure semantics (fail fast & loud)
 
@@ -231,7 +232,7 @@ Gateway URL + access key come from the existing `gateway` section (no duplicatio
 ## 8. Out of scope (v1)
 
 - Attachments / images / vision pipeline (runner's auto-vision is UI-driven; headless callers can pass vision through dedicated `vision.*` tool calls instead).
-- Streaming output to callers (non-streaming only).
+- Incremental response text in the final tool result (SSE is the internal transport; `chat.send` returns the completed reply).
 - Per-session tool filters beyond the global exclude list.
 - Session rename (`name` is the ID; rename = create + inject history + delete — rarely needed, add if it bites).
 
@@ -299,7 +300,7 @@ Adopted into this spec:
 - **Tool loop**: `finish_reason === 'tool_calls'` → execute → insert `role:'tool'` results at reserved positions `f.idx + 1 + i` with `tool_call_id` → loop. Results persisted atomically per hop (runner: `executeToolCalls`, ~:838-855).
 - **Tool-call fragment assembly**: streaming `delta.tool_calls` accumulate by index (name + arguments strings) (~:905-916) — irrelevant for us (non-streaming), cited for completeness.
 - **Hop caps, steps not time**: 200 attended / 100 unattended (:67-70). Rationale: a loop IS repeated hops; wall-clock punishes slow-but-correct. We tighten to 25 for headless one-shots.
-- **Timers**: TTFT 120 s (:55-63), stream stall 300 s. For non-streaming: single request timeout = TTFT equivalent (config `requestTimeoutMs`).
+- **Timers**: total `timeoutMs` deadline plus independent 120 s streaming no-data guard. Non-streaming summarize uses the total request timer. Caller abort and timer cleanup apply on every exit path (updated for #101).
 - **Tool errors don't break the loop**: catch → `toolStatus:'error'`, result text `Tool error: <msg>` → model sees it and adapts (:838-841).
 - **Single dispatcher tool**: chat app drives THIS server via one tool named `tools`, called as `callTool(dispatcher, { method, payload })` (:338-342) — precedent for §5 advertisement.
 - **Args parsing**: runner does `try { JSON.parse(arguments) } catch { args = {} }` — tolerant boundary. Our spec: malformed args → tool result records `toolStatus:'error'` (model sees the parse error; no silent {}-substitution).

@@ -25,7 +25,6 @@ import {
     contextRename as notepadContextRename, contextRemove as notepadContextRemove,
     FILE_REF_RE as notepadFileRefRe,
 } from './agents/notepad/index.js';
-import { submitIngest as nconvertSubmit, serviceCall as nconvertCall, uiJob, subscribeJobs } from './agents/nconvert/index.js';
 import { initUploadRoutes } from './upload.js';
 
 const PROTOCOL_VERSION = '2024-11-05';
@@ -64,11 +63,13 @@ if (fs.existsSync(configPath)) serverConfig = JSON.parse(fs.readFileSync(configP
 const gatewayUrl = process.env.GATEWAY_URL || serverConfig.gateway?.wsUrl || 'ws://localhost:3400/v1/realtime';
 const gatewayHttp = process.env.GATEWAY_HTTP_URL || serverConfig.gateway?.httpUrl || 'http://localhost:3400';
 const gatewayAccessKey = process.env.GATEWAY_ACCESS_KEY || serverConfig.gateway?.accessKey || null;
-// Embeds go through the gateway (gateway owns the model — no model is sent,
-// the gateway resolves its default embed model).
+// Embeds use the configured service. EMBED_MODEL is optional: strict
+// OpenAI-compatible providers require it, while the gateway-owned route
+// keeps its default when the field is omitted.
 // The gateway proxies to the Fatten wrapper with abort propagation + timeout.
 const embedUrl = process.env.EMBED_URL || gatewayHttp;
-const embedClient = createEmbedClient(embedUrl, gatewayAccessKey);
+const embedModel = process.env.EMBED_MODEL || serverConfig.gateway?.embedModel || null;
+const embedClient = createEmbedClient(embedUrl, gatewayAccessKey, embedModel);
 const gatewayClient = createGatewayClient(gatewayUrl, gatewayHttp, gatewayAccessKey, embedClient);
 
 const globalContext = {
@@ -91,6 +92,22 @@ const sessions = new Map();
 
 // Streamable HTTP GET streams (/mcp/compact): Map<streamId, res>
 const mcpStreams = new Map();
+// Owner bound at the GET /mcp/compact connect (the POSTs of that stream
+// carry only the mcp-session-id): Map<streamId, owner>
+const streamOwners = new Map();
+
+// Memory owner for a connection. The chat backend sends the logged-in
+// username as X-MCP-User; clients without the header (VS Code, scripts)
+// are the default owner — set config.agents.memory.defaultOwner.
+function ownerFromHeader(value) {
+    if (typeof value !== 'string') return null;
+    const owner = value.trim().toLowerCase();
+    if (!owner) return null;
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(owner)) {
+        throw new Error(`X-MCP-User must match [a-z0-9][a-z0-9_-]{0,63} (got "${value}")`);
+    }
+    return owner;
+}
 
 // ── In-flight tool calls, cancellable by JSON-RPC id (issue #45) ──────────
 // MCP lets a client abandon a request with `notifications/cancelled`
@@ -208,7 +225,11 @@ async function start() {
     app.post('/api/tools/call', adminOnly, express.json({ limit: '300mb' }), async (req, res) => {
         const { name, args = {} } = req.body || {};
         if (!name) { res.status(400).json({ error: 'name required' }); return; }
-        const result = await routeToolCall(name, args, globalContext);
+        const result = await routeToolCall(name, args, {
+            ...globalContext,
+            toolUsage: { client: req.headers['user-agent'] || null, session: null },
+            owner: ownerFromHeader(req.headers['x-mcp-user']),
+        });
         res.json(result);
     });
 
@@ -317,70 +338,8 @@ async function start() {
         }
     });
 
-    // ── nConvert ingest: REST + SSE, proxied to nDeck ──
-    // The engine, job records and artefacts live in ndeck-server. These
-    // routes keep the URLs and payload shapes the admin dashboard and the review
-    // page already use; nothing here owns state. LAN-trust posture, same as
-    // /notepad/ and /storage/.
-    const nconvertRoute = (fn) => async (req, res) => {
-        try { res.json(await fn(req)); } catch (e) { res.status(502).json({ error: e.message }); }
-    };
-
-    app.get('/nconvert/jobs', nconvertRoute(async (req) => {
-        // An absent filter must be *absent*: `?state=` would reach the service as
-        // a filter on the empty string and match nothing.
-        const params = new URLSearchParams();
-        if (req.query.state) params.set('state', req.query.state);
-        params.set('limit', String(Math.min(Number(req.query.limit ?? 50), 200)));
-        const payload = await nconvertCall('GET', `/api/jobs?${params.toString()}`);
-        return { jobs: (payload.jobs ?? []).map(uiJob) };
-    }));
-    app.get('/nconvert/jobs/:id', nconvertRoute(async (req) => {
-        const suffix = req.query.since === undefined ? '' : `?since=${encodeURIComponent(req.query.since)}`;
-        const payload = await nconvertCall('GET', `/api/jobs/${encodeURIComponent(req.params.id)}${suffix}`);
-        return { job: uiJob(payload.job), activity: payload.activity };
-    }));
-    app.post('/nconvert/jobs', express.json({ limit: '64kb' }), async (req, res) => {
-        try { res.json(await nconvertSubmit(req.body ?? {})); } catch (e) { res.status(400).json({ error: e.message }); }
-    });
-    app.post('/nconvert/jobs/:id/cancel', nconvertRoute(async (req) => {
-        const payload = await nconvertCall('POST', `/api/jobs/${encodeURIComponent(req.params.id)}/cancel`);
-        return { job: uiJob(payload.job) };
-    }));
-
-    // Live progress. The service emits one `job` event per change; the review UI
-    // listens for job.queued / started / update / done / failed / cancelled, so
-    // subscribeJobs translates. A snapshot is written first, so a late subscriber
-    // sees the current queue state.
-    app.get('/nconvert/events', async (req, res) => {
-        res.writeHead(200, {
-            'Content-Type': 'text/event-stream',
-            'Cache-Control': 'no-cache, no-transform',
-            Connection: 'keep-alive',
-            'X-Accel-Buffering': 'no'
-        });
-        res.write(': connected\n\n');
-        let close = () => {};
-        const heartbeat = setInterval(() => {
-            try { res.write(': heartbeat\n\n'); } catch { /* connection gone */ }
-        }, 25000);
-        try {
-            const snapshot = await nconvertCall('GET', '/api/jobs?limit=100');
-            res.write(`event: queue.snapshot\ndata: ${JSON.stringify({ jobs: (snapshot.jobs ?? []).map(uiJob) })}\n\n`);
-            close = await subscribeJobs(
-                (type, payload) => {
-                    try { res.write(`event: ${type}\ndata: ${JSON.stringify(payload)}\n\n`); } catch { /* gone */ }
-                },
-                { onError: (error) => { try { res.write(`event: job.stream-error\ndata: ${JSON.stringify({ error: error.message })}\n\n`); } catch { /* gone */ } } }
-            );
-        } catch (error) {
-            res.write(`event: job.stream-error\ndata: ${JSON.stringify({ error: error.message })}\n\n`);
-        }
-        req.on('close', () => {
-            clearInterval(heartbeat);
-            close();
-        });
-    });
+    // nConvert is a standalone microservice. MCP tools live in
+    // src/agents/nconvert; legacy nDeck job/UI/SSE proxy routes are retired.
 
     // ── Upload handoff: bytes in, a path handle out ──
     // POST /upload streams a raw body to data/uploads/<id>/<name> and returns
@@ -457,7 +416,7 @@ Tools are NOT interchangeable across contexts. Each tool executes in ONE place:
   CONTEXT A: MCP Server (this server, port 3100)
     Your top-level MCP calls land here. Tools: storage.*, memory.*,
     forge.*, vdb.*, vision.*, llm.*, git.*, browser.*,
-    research.*, inspector.*, media.*.
+    research.*, inspector.*, media.*, workspace.*.
     Runs in the MCP server Node.js process.
     CAN reach: filesystem, LLM Gateway, browser sessions, GitHub API.
 
@@ -928,100 +887,52 @@ returned image, so a model returning mixed candidates gets both treatments.
 
 
 ═══════════════════════════════════════════════════════════════
-NCONVERT — Universal document → Markdown (nDeck service)
+NCONVERT — Universal document → Markdown (standalone microservice)
 ═══════════════════════════════════════════════════════════════
 
-The engine is no longer in this repo. ndeck-server
-(D:\DEV\nDeck) owns conversion, job records and the artefact
-folders; these tools are thin proxies to it over HTTP and keep their
-names, arguments and response shapes. If the service is down every
-call fails loudly naming the URL — there is no local fallback.
+Canonical engine/service: D:\DEV\nConvert. nconvert-service uses
+nHttp/nLogger; nconvert-worker alone links nConvert/PDFium. These tools
+are thin HTTP adapters. No nDB, nDeck, NAPI or Node conversion fallback
+appears in the path.
 
-Converts a document into a self-contained item under storage
-ingest/<id>/: original.<ext> (provenance), document.md (L1 MD-Blocks),
-meta.json (detection verdict, stats, ALL warnings), item.json (manifest),
-assets/ (extracted images, audio, video, attachments). The folder
-relocates as a unit.
+LIVE: mechanical conversion into the configured storage/ingest folder.
+Each item carries document.md, meta.json, item.json, optional assets/
+and original.<ext> by default. The convert result includes the manifest
+and absolute artefact paths. Same bytes + engine + settings reuse;
+force:true creates a new item.
 
-Detection is by magic bytes; the extension only breaks ties. Unknown
-formats, corrupt containers and limit breaches are hard errors naming
-what was probed; partial conversions succeed WITH warnings — read them,
-they mark every absorbed variance.
-
-WHAT IS LIVE TODAY: the mechanical lane, for every format the engine
-supports (txt/csv/tsv/md/json/yaml/toml/xml, pdf, docx, pptx, xlsx,
-xlsb, xls, odt, odp, ods, epub, eml, mbox, doc, rtf). PDFs keep measured
-layout when PDFium is configured.
-
-NOT LIVE YET — these refuse with a precise reason instead of degrading:
-depth 'deep', OCR of scan-only PDFs and standalone images, summary
-generation (L0), and the independent audit. Until they land, the old
-Node deep path is gone, so treat deep ingest as unavailable rather than
-pretending mechanical output is a deep conversion.
+NOT LIVE: deep/OCR routing, persisted job history/cancel, MCP item-list
+and layer-fetch routes, L0 summaries, independent audit, and the legacy
+review UI/upload/SSE surface. Calls for these fail explicitly.
 
   nconvert.convert — { path*, depth?, assets?, keepOriginal?, ocr?, name?, force? }
-      Convert one file (storage-relative or absolute path). depth
-      'mechanical' (default) is deterministic text + embedded-image
-      extraction; 'deep' is refused for now. ocr and any other deep-lane
-      argument are refused, not ignored. name only renames the item
-      folder, never the source. Repeat submits of the same bytes with the
-      same engine and settings return the existing item (reused: true);
-      pass force:true to reconvert.
+      Convert one storage-relative or absolute server-side path inline.
+      Returns { result, manifest, reused }. depth:'deep' and OCR refuse.
 
-  nconvert.enqueue — same arguments, same routing. Named for clients
-      expressing async intent; the mechanical lane answers inline, so the
-      response is the completed artefact, not a handle.
-
-  nconvert.jobs — { state?, limit? }
-      Job history, newest first, with the active step. Mechanical ingests
-      run inside their request, so a job is a report, not a queue position.
-  nconvert.job — { id*, since?, activityLimit? }
-      One job: step timings, result link, error. Structured activity
-      records land with the queued lanes; since is accepted for the
-      reconnect-safe contract and currently returns an empty page.
-  nconvert.cancel — { id* }
-      Refused for running inline jobs: there is no checkpoint inside a
-      single request to stop at. Honest refusal, not a false "requested".
+  nconvert.enqueue — same arguments and inline completed response; no
+      queued handle is created in this slice.
 
   nconvert.capabilities — {}
-      Live format matrix, limits in force, converter version, and an
-      explicit statement of which lanes are unavailable. Call it before
-      throwing an exotic file at convert.
+      Engine identity/version, live formats, limits, filesystem layout
+      and explicit notLive lanes.
 
-  nconvert.items — { limit? }
-      The artefact registry, newest first: id, source, format, depth,
-      section/page counts, which layers the item carries.
+  nconvert.jobs / job / cancel — refused: no persisted job queue.
+  nconvert.items / fetch — refused: use convert's item id/artefact paths.
+  nconvert.verify — refused until the audit lane lands.
+  nconvert.summarize — refused until L0 generation lands.
 
-  nconvert.fetch — { item*, layer?, section?, page?, asset?, maxChars? }
-      Read ONE layer of an ingested item — progressive disclosure:
-        document  (L1) full MD-Blocks text, or one section via section:N
-        mechanical     the deterministic conversion, when one is kept
-        verification   the audit report, when one exists
-        page      (L2) rasterized page image: returns path + URL
-        asset     (L2) extracted image/attachment: returns path + URL
-        original  (L3) byte-exact source: returns path + URL
-        summary   (L0) not available yet — it names that reason
-      Binary layers return a path and URL, never inline bytes.
-
-  nconvert.verify — { item* }      Refused until the audit lane lands.
-  nconvert.summarize — { item* }   Refused until L0 generation lands.
-
-Spec: nDeck docs/rust-backend-plan.md. Engine: nConvert, linked
-in-process by ndeck-convert-worker (the only process that loads
-PDFium). The review surface lives here: /nconvert (page), POST
-/nconvert/upload, GET /nconvert/events (SSE) and GET /files/<path>
-(the engine's artefact namespace, proxied). nconvert.capabilities
-advertises them under its "ui" field.
+Service spec: D:\DEV\nConvert\docs\SPEC.md. Workshop runtime: nPM
+service nconvert; interim MCP adapter defaults to 127.0.0.1:3520.
+Later nDeck adopts the same service definition directly.
 
 ═══════════════════════════════════════════════════════════════
-PRINT — MD-Blocks → PDF + exact page review
+PRINT — MD-Blocks → PDF + page map
 ═══════════════════════════════════════════════════════════════
 
-Render MD-Blocks through the canonical nui_wc2 renderer, paginate with
-Chromium, and rasterize the FINISHED PDF with PDFium for visual review.
-The caller can iterate on page breaks without editing the source. Frontmatter
-print.breakBefore/print.breakAfter persist breaks; the direct visual page
-editor is available to humans at /print.
+Render MD-Blocks through the canonical nui_wc2 renderer and paginate with
+Chromium. The caller can iterate on page breaks without editing the source.
+Frontmatter print.breakBefore/print.breakAfter persist breaks; the direct
+visual page editor is available to humans at /print.
 
   print.render — { path* | markdown*, basePath?, name?, format?, orientation?,
                    margin?, style?, breakBefore?, breakAfter?, sectionPages?,
@@ -1029,15 +940,19 @@ editor is available to humans at /print.
       Write document.pdf + render.json under storage/prints. breakBefore
       and breakAfter target MD-Blocks IDs; unknown or duplicate targets
       fail. preset=page-break and frontmatter print.sectionPages work too.
-      preview defaults true: every page is written as PNG and selected
-      pages are attached inline. The result lists valid break-target IDs.
-      Path-based renders also return a structured ui action for the /print
-      page-break editor; inline-markdown renders omit it (no source file).
-      Relative media resolve against the source file (or basePath).
+      The reply is text: a page map (what starts each page, where its last
+      break target sits) and every break target with page and vertical
+      position — read pagination from it, not from pictures. No page image
+      is made unless asked: pages = 1-based numbers to rasterize and attach
+      inline; preview=true additionally writes every page as a PNG (bounded
+      by agents.print.maxPages). Path-based renders also return a structured
+      ui action for the /print page-break editor; inline-markdown renders
+      omit it (no source file). Relative media resolve against the source
+      file (or basePath).
 
   print.preview — { path*, pages?, width?, name? }
       Rasterize selected 1-based pages of an existing PDF and attach the
-      exact page images. Use this to inspect another break iteration.
+      exact page images. Use this to look at pages without rendering again.
 
 ═══════════════════════════════════════════════════════════════
 CHART — Diagrams as SVG (nCharts)
@@ -1225,6 +1140,13 @@ thumbnail, m4a → mp3, video → keyframe, transcode.
       Show usage-monitor health: timer state, last run timestamp and
       duration, per-provider last-success age and last error. Read-only.
 
+  usage-monitor.usage_snapshot — {}
+      LLM subscription quotas as of the last cycle (refreshes every 10
+      min) — one line per provider: window kind, usedPct, reset time,
+      pools with remaining/limit. Read from cache, no scrape — the cheap
+      session-start glance at which models are near their limit.
+      usage_scan only when fresh numbers are required.
+
 
 ═══════════════════════════════════════════════════════════════
 LLM — Direct Model Access
@@ -1235,25 +1157,40 @@ or tasks that need a different model than the current one.
 
   llm.query — { prompt*, files?: string[], systemPrompt?, timeout? }
       Send a prompt to the LLM. files: absolute paths to include as context.
-      systemPrompt: override the default system prompt. timeout: request
-      timeout in seconds (>0, ≤600).
+      systemPrompt: override the default system prompt. timeout is the total
+      Gateway deadline in seconds (>0, ≤600); a separate 120s no-data
+      inactivity guard applies. Streaming deltas/activity emit MCP progress
+      when a progressToken is supplied. The workshop MCP caller still caps
+      synchronous tools/call at about 120s.
       EXAMPLE: {"method":"llm.query","payload":{"prompt":"Explain async/await in JS"}}
 
   llm.session_create — { model*, files?: string[], systemPrompt?, timeout? }
       Create a long-lived session with a PINNED model, optionally ingesting
       a file set once (cheap-model codebase-analyst pattern). timeout sets
-      the session's default query timeout in seconds (>0, ≤600). Returns a
-      sessionId. Sessions expire after an idle TTL; history is replayed
-      per call (the Gateway stays stateless).
+      the session's default total Gateway query deadline in seconds (>0,
+      ≤600). Returns a sessionId. Sessions expire after an idle TTL; history
+      is replayed per call (the Gateway stays stateless).
 
-  llm.session_query — { sessionId*, prompt*, model?, timeout? }
+  llm.session_query — { sessionId*, prompt*, model?, timeout?, async? }
       Query a pinned-model session — the model retains all prior context
       (ingested files + earlier turns). Optional per-call model overrides
       the pin for this call only. timeout (seconds, >0, ≤600) overrides the
-      session default. Failed queries do not remain in replayed history.
+      session default. Failed/cancelled queries do not enter history; one
+      active query per session. async:true returns a queryId immediately and
+      escapes the workshop caller's ~120s synchronous tools/call cap.
+      Use async for long generations; progress alone does not raise that cap.
+
+  llm.session_query_status — { sessionId*, queryId* }
+      Poll status/result: running|complete|error|cancelled, elapsed and last
+      activity, bytes/chars/deltas, terminal result or coded error, and
+      historyCommitted. Latest 8 terminal runs per session are retained.
+
+  llm.session_query_cancel — { sessionId*, queryId* }
+      Abort an active query. Cancellation and late completion cannot commit
+      history; an already-terminal query is returned unchanged.
 
   llm.session_close — { sessionId* }
-      Close a session and free its state.
+      Close a session, cancel its active query, and free its state.
 
 
 ═══════════════════════════════════════════════════════════════
@@ -1287,6 +1224,31 @@ no addon or ONNX runtime in Node). Indexes storage files on a timer (default
   vdb.build_index — { collections? }
       Commit all open collections in nvdb serve (v2 scans flat SIMD below
       flat_search_cutoff; there is no HNSW build).
+
+
+═══════════════════════════════════════════════════════════════
+WORKSPACE — Read-only source trees, never indexed
+═══════════════════════════════════════════════════════════════
+
+Bounded inspection of explicitly configured local source-tree mounts. There
+are NO write/delete tools and mounts are never registered with VDB. Paths are
+mount-relative. Environment/credential/key files and .git are denied. Use grep
+to locate text, then read only the window needed — never the whole file by habit.
+
+  workspace.stat — { mount*, path? }
+      File/directory metadata without reading content.
+
+  workspace.read — { mount*, path*, offset?+length? | head? | tail? }
+      UTF-8 partial read. With no window, returns at most 64 KiB from offset 0.
+      offset+length selects bytes; head/tail select lines. Responses include
+      totalBytes, returnedBytes and content; ranges add truncation/nextOffset. Oversized head/tail responses fail rather than truncating.
+
+  workspace.list — { mount*, path?, recursive?, pattern?, limit? }
+      Bounded directory entries. Sensitive files are omitted.
+
+  workspace.grep — { mount*, path?, pattern*, maxMatches?, context?, ignoreCase? }
+      Regex matches with line numbers, optional context, scannedFiles and
+      truncation. Directory searches skip sensitive files and node_modules.
 
 
 ═══════════════════════════════════════════════════════════════
@@ -1494,14 +1456,18 @@ fails as a tool-result error, never hangs).
       Create a session. Throws if the name exists. model must be a known
       gateway chat model ID (validated at create time).
       Name charset: [a-z0-9][a-z0-9._-]*.
-      timeoutMs: session-scoped per-hop gateway request timeout in ms
+      timeoutMs: session-scoped per-hop total Gateway deadline in ms
       (default: config requestTimeoutMs, 120000) — raise it (e.g. 600000)
-      when the session must handle long generations. Changeable via
-      chat.update.
+      when the session must handle long generations. A separate 120s
+      no-data inactivity guard applies. Changeable via chat.update.
+      The workshop MCP caller still caps the whole synchronous chat.send
+      tools/call at about 120s, including all hops; use llm.session_query
+      async:true for long direct generations that need an async handle.
 
   chat.models — {}
-      List valid gateway chat model IDs (with owner/type metadata where
-      available). The authoritative source for model args everywhere.
+      List gateway chat models with every metadata field supplied by GET
+      /v1/models (plus the legacy ownedBy alias for owned_by). The
+      authoritative source for model args everywhere.
 
   chat.send — { name*, message*, model? }
       Send a user message; runs the tool loop to completion. Returns
@@ -1519,10 +1485,10 @@ fails as a tool-result error, never hangs).
 
   chat.status — { name? }
       Live activity of running/last chat.send runs: phase, hops, current
-      tool, token tally, recent events (ring buffer). In-memory only —
-      dies with the process, never touches session files. No name →
-      all sessions, summary form; name → full detail incl. lastEvents;
-      unknown name → phase 'never-run'.
+      tool, token tally, stream bytes/chars/deltas, recent events (ring
+      buffer). In-memory only — dies with the process, never touches session
+      files. No name → all sessions, summary form; name → full detail incl.
+      lastEvents; unknown name → phase 'never-run'.
 
   chat.history — { name*, lastN? }
       Stored messages, chronological, full fidelity. lastN trims to the
@@ -1530,8 +1496,8 @@ fails as a tool-result error, never hangs).
 
   chat.update — { name*, systemPrompt?, model?, timeoutMs? }
       Mid-life re-pin. At least one field required. timeoutMs: number sets
-      the session's per-hop gateway request timeout (ms); null resets to
-      the config default (120000).
+      the session's per-hop total Gateway deadline (ms); null resets to the
+      config default (120000). A separate 120s no-data guard applies.
 
   chat.compact — { name*, strategy*, keep?, upTo?, model? }
       Caller-invoked compaction: 'clear' (wipe; keep preserves last N),
@@ -1541,6 +1507,19 @@ fails as a tool-result error, never hangs).
 
   chat.delete — { name* }
       Remove the session file. Irreversible.
+
+
+═══════════════════════════════════════════════════════════════
+TOOL USAGE — Workshop execution metrics
+═══════════════════════════════════════════════════════════════
+
+  tool-usage.stats — { days?, tool?, client? }
+      Aggregate completed workshop calls by canonical native tool, client and
+      UTC day, with counts, errors and durations. days limits to the most recent
+      N days; omit it for all retained history. tool takes the canonical native
+      name (e.g. vdb_search). Raw rows are pruned after the configured
+      agents.tool-usage.retentionDays (default 30). Arguments are never stored,
+      and this stats method is excluded from its own metrics.
 
 
 ═══════════════════════════════════════════════════════════════
@@ -1612,6 +1591,24 @@ Stale pins are surfaced, never auto-archived.
 
 
 ═══════════════════════════════════════════════════════════════
+WAKEUP — Session-Start Orientation Brief
+═══════════════════════════════════════════════════════════════
+
+One deterministic, compact read-only brief assembling the existing session-start
+sources into four sections: Now (telemetry, services, alerts, LLM quotas),
+Recent (genuinely recent memories + dream-map pulse + optional topic recall),
+Us (recent partnership entries from the-between), and Commitments (notepad
+deadlines, active tasks, optional project context). Every source carries its
+timestamp and fails loudly per source without hiding missing data. Respects
+per-owner memory isolation (omits the single-owner notepad for non-default users).
+
+  wakeup.brief — { topic?, context?, recentLimit?, betweenLimit? }
+      topic: optional focus query (runs top-4 memory.recall under Recent).
+      context: optional notepad context name (surfaces open items under Commitments).
+      recentLimit: 1-20 (default 6). betweenLimit: 1-15 (default 5).
+
+
+═══════════════════════════════════════════════════════════════
 IMPORTANT RULES
 ═══════════════════════════════════════════════════════════════
 
@@ -1656,6 +1653,8 @@ IMPORTANT RULES
     const compactTools = [COMPACT_TOOL];
 
     const COMPACT_TO_LEGACY = {
+        "wakeup.brief": "wakeup_brief",
+
         "memory.store": "memory_store", "memory.recall": "memory_recall", "memory.get": "memory_get",
         "memory.update": "memory_update", "memory.list": "memory_list", "memory.forget": "memory_forget",
         "memory.overview": "memory_overview",
@@ -1717,13 +1716,19 @@ IMPORTANT RULES
         "agents.approve": "agents_approve", "agents.create": "agents_create",
 
         "usage-monitor.usage_scan": "usage_scan", "usage-monitor.usage_status": "usage_status",
+        "usage-monitor.usage_snapshot": "usage_snapshot",
+        "tool-usage.stats": "tool_usage_stats",
 
         "llm.query": "query_model",
         "llm.session_create": "llm_session_create", "llm.session_query": "llm_session_query",
+        "llm.session_query_status": "llm_session_query_status", "llm.session_query_cancel": "llm_session_query_cancel",
         "llm.session_close": "llm_session_close",
 
         "vdb.search": "vdb_search", "vdb.status": "vdb_status",
         "vdb.trigger_scan": "vdb_trigger_scan", "vdb.build_index": "vdb_build_index",
+
+        "workspace.stat": "workspace_stat", "workspace.read": "workspace_read",
+        "workspace.list": "workspace_list", "workspace.grep": "workspace_grep",
 
         "storage.stat": "storage_stat", "storage.read": "storage_read",
         "storage.write": "storage_write", "storage.list": "storage_list",
@@ -1873,9 +1878,13 @@ IMPORTANT RULES
         });
         mcpStreams.set(streamId, res);
         const keepalive = setInterval(() => res.write(':\n\n'), 15000);
+        // Streamable-HTTP carries the owner on every POST (no server-side
+        // session object to hang it on), so remember it per stream id.
+        streamOwners.set(streamId, ownerFromHeader(req.headers['x-mcp-user']));
         res.on('close', () => {
             clearInterval(keepalive);
             mcpStreams.delete(streamId);
+            streamOwners.delete(streamId);
         });
     });
 
@@ -1995,6 +2004,11 @@ IMPORTANT RULES
                 const context = {
                     ...globalContext,
                     signal: call.signal,
+                    toolUsage: {
+                        client: req.headers['user-agent'] || null,
+                        session: req.headers['mcp-session-id'] || null,
+                    },
+                    owner: ownerFromHeader(req.headers['x-mcp-user']) ?? (mcpStreams.has(req.headers['mcp-session-id']) ? streamOwners.get(req.headers['mcp-session-id']) : null) ?? null,
                     progress: (message, progress, total) => {
                         if (!progressToken) return;
                         sendEvent({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken, progress, total, message } });
@@ -2050,7 +2064,12 @@ IMPORTANT RULES
         res.write(`event: endpoint\ndata: /message/compact?sessionId=${sessionId}\n\n`);
 
         const send = (msg) => sseWrite(res, 'message', msg);
-        sessions.set(sessionId, { res, send });
+        sessions.set(sessionId, {
+            res,
+            send,
+            client: req.headers['user-agent'] || null,
+            owner: ownerFromHeader(req.headers['x-mcp-user']),
+        });
 
         res.on('close', () => {
             logger.info(`Compact session disconnected`, { sessionId }, 'MCP');
@@ -2082,6 +2101,9 @@ IMPORTANT RULES
         let result;
         switch (msg.method) {
             case 'initialize':
+                if (typeof msg.params?.clientInfo?.name === 'string' && msg.params.clientInfo.name) {
+                    session.client = msg.params.clientInfo.name;
+                }
                 result = jsonrpcResponse(msg.id, {
                     protocolVersion: PROTOCOL_VERSION,
                     capabilities: { tools: { listChanged: true }, resources: { listChanged: false, subscribe: false } },
@@ -2160,6 +2182,8 @@ IMPORTANT RULES
                 const context = {
                     ...globalContext,
                     signal: call.signal,
+                    toolUsage: { client: session.client || null, session: sessionId },
+                    owner: session.owner,
                     progress: (message, progress, total) => {
                         if (!progressToken) return;
                         session.send({

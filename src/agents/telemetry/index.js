@@ -8,7 +8,7 @@ let npmUrl = 'http://192.168.0.100:9333';
 export async function init(context) {
     localwebUrl = context.config.agents?.telemetry?.localwebUrl ?? localwebUrl;
     npmUrl = context.config.agents?.telemetry?.npmUrl ?? npmUrl;
-    return { status: 'initialized', localwebUrl, npmUrl };
+    return { status: 'initialized', localwebUrl, npmUrl, fetchSections };
 }
 
 export async function shutdown() {}
@@ -139,6 +139,31 @@ function renderServices(o) {
     return lines.join('\n');
 }
 
+// ── structured fetch (reused by telemetry_report + wakeup) ──────────────
+
+const SECTION_PATHS = {
+    status: '/api/status',
+    hardware: '/api/hardware',
+    alerts: '/api/alerts',
+    cluster: '/api/cluster/summary',
+    services: '/api/services/overview',
+};
+
+export async function fetchSections(wanted = ['status', 'hardware', 'alerts', 'cluster', 'services']) {
+    const results = await Promise.allSettled(wanted.map(w => {
+        const p = SECTION_PATHS[w];
+        if (!p) return Promise.reject(new Error(`unknown telemetry section "${w}"`));
+        return fetchJson(p);
+    }));
+    const data = {};
+    const errors = {};
+    wanted.forEach((w, i) => {
+        if (results[i].status === 'fulfilled') data[w] = results[i].value;
+        else errors[w] = results[i].reason?.message ?? String(results[i].reason);
+    });
+    return { fetchedAt: new Date().toISOString(), localwebUrl, npmUrl, data, errors };
+}
+
 // ── tool handler ────────────────────────────────────────────────────────
 
 export async function telemetry_report(args) {
@@ -146,36 +171,35 @@ export async function telemetry_report(args) {
         ? args.sections
         : ['status', 'hardware', 'alerts', 'cluster', 'services'];
 
-    const endpoints = {
-        status: { path: '/api/status', render: renderStatus },
-        hardware: { path: '/api/hardware', render: renderHardware },
-        alerts: { path: '/api/alerts', render: renderAlerts },
-        cluster: { path: '/api/cluster/summary', render: renderCluster },
-        services: { path: '/api/services/overview', render: renderServices }
+    const renderers = {
+        status: renderStatus,
+        hardware: renderHardware,
+        alerts: renderAlerts,
+        cluster: renderCluster,
+        services: renderServices
     };
 
-    const results = await Promise.allSettled(wanted.map(w => fetchJson(endpoints[w].path)));
+    const { fetchedAt, data, errors } = await fetchSections(wanted);
 
     const sections = [];
     const failures = [];
-    wanted.forEach((w, i) => {
-        const r = results[i];
-        if (r.status === 'fulfilled') {
-            sections.push(endpoints[w].render(r.value));
+    for (const w of wanted) {
+        if (Object.hasOwn(data, w)) {
+            sections.push(renderers[w](data[w]));
         } else {
             failures.push(w);
-            logger.warn(`telemetry_report: section '${w}' failed: ${r.reason?.message ?? r.reason}`, null, 'Telemetry');
+            logger.warn(`telemetry_report: section '${w}' failed: ${errors[w]}`, null, 'Telemetry');
         }
-    });
+    }
 
     if (failures.length === wanted.length) {
         return {
-            content: [{ type: 'text', text: `Telemetry report failed: localweb2 unreachable at ${localwebUrl} (${results[0].reason?.message ?? 'unknown error'}).` }],
+            content: [{ type: 'text', text: `Telemetry report failed: localweb2 unreachable at ${localwebUrl} (${errors[wanted[0]] ?? 'unknown error'}).` }],
             isError: true
         };
     }
 
-    let text = `# Lab Telemetry Report\n${new Date().toISOString()}\n\n${sections.join('\n\n')}`;
+    let text = `# Lab Telemetry Report\n${fetchedAt}\n\n${sections.join('\n\n')}`;
     if (failures.length > 0) text += `\n\n(unavailable sections: ${failures.join(', ')})`;
 
     return { content: [{ type: 'text', text }], isError: false };

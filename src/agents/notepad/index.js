@@ -123,6 +123,8 @@ export async function init(context) {
         `[Notepad] ndb serve db "${dbName}" at ${baseUrl} (${await countItems()} items, ${(await listContextDocs()).length} contexts)`,
         null, 'Notepad'
     );
+
+    return { snapshot };
 }
 
 async function iterAllDocs() {

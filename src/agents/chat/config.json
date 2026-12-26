@@ -10,14 +10,15 @@
                 "properties": {
                     "name": { "type": "string", "description": "Session name — the ID, human-addressable, used as filename" },
                     "model": { "type": "string", "description": "Gateway chat model ID to pin (e.g. deepseek-flash-chat, kimi-k3-chat)" },
-                    "systemPrompt": { "type": "string", "description": "Optional system prompt for the session" }
+                    "systemPrompt": { "type": "string", "description": "Optional system prompt for the session" },
+                    "timeoutMs": { "type": ["number", "null"], "description": "Optional per-hop total Gateway deadline in ms. Null uses config requestTimeoutMs (120000). Separate 120s no-data guard applies." }
                 },
                 "required": ["name", "model"]
             }
         },
         {
             "name": "chat_models",
-            "description": "List valid gateway chat model IDs (with owner/type metadata where available) — the authoritative source for the model argument of chat.create/update/send. Validation errors from those tools also inline the full valid-ID list.",
+            "description": "List gateway chat models with every metadata field supplied by GET /v1/models (plus the legacy ownedBy alias for owned_by) — the authoritative source for the model argument of chat.create/update/send. Validation errors from those tools also inline the full valid-ID list.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -26,7 +27,7 @@
         },
         {
             "name": "chat_send",
-            "description": "Send a user message to a session and run its tool loop to completion. Returns { reply, toolCalls, hops, usage, messageCount, historyBytes }. The session's model sees ONE dispatcher tool ('workshop') giving it the full workshop tool catalog. Optional per-send model override (does NOT re-pin the session — use chat.update for that). Cyclic sends (target already upstream in the call chain) fail as tool-result errors, never queue.",
+            "description": "Send a user message to a session and run its tool loop to completion. Returns { reply, toolCalls, hops, usage, messageCount, historyBytes }. The workshop MCP caller limits synchronous tools/call to about 120s, including all hops. The session's model sees ONE dispatcher tool ('workshop') giving it the full workshop tool catalog. Optional per-send model override (does NOT re-pin the session — use chat.update for that). Cyclic sends (target already upstream in the call chain) fail as tool-result errors, never queue.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -61,7 +62,7 @@
         },
         {
             "name": "chat_status",
-            "description": "Live activity of running/last chat.send runs from an in-memory registry: phase (queued|waiting-gateway|tool-call|idle|error|never-run), hops, currentTool, tokensSoFar, lastEvents (ring buffer, cap 20). No name → all sessions, summary form. With name → full detail incl. lastEvents. Unknown name → phase 'never-run' (not an error). Pure in-memory — dies with the process; never touches the session queue or files.",
+            "description": "Live activity of running/last chat.send runs from an in-memory registry: phase (queued|waiting-gateway|tool-call|idle|error|never-run), hops, currentTool, tokensSoFar, stream deltaCount/receivedChars/receivedBytes, lastEvents (ring buffer, cap 20). No name → all sessions, summary form. With name → full detail incl. lastEvents. Unknown name → phase 'never-run' (not an error). Pure in-memory — dies with the process; never touches the session queue or files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -90,7 +91,8 @@
                 "properties": {
                     "name": { "type": "string", "description": "Session name" },
                     "systemPrompt": { "type": "string", "description": "New system prompt" },
-                    "model": { "type": "string", "description": "New gateway chat model ID to pin" }
+                    "model": { "type": "string", "description": "New gateway chat model ID to pin" },
+                    "timeoutMs": { "type": ["number", "null"], "description": "Per-hop total Gateway deadline in ms; null resets to config default. At least one update field is required." }
                 },
                 "required": ["name"]
             }

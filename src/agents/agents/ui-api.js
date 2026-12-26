@@ -2,7 +2,7 @@
 //
 // Self-registering from the agent's init(context.app), so the server core needs
 // no route table of its own — the only core touchpoint stays the compact tool
-// mapping. GET routes are observation; every mutation is POST + JSON + loopback
+// mapping. GET routes are observation; every mutation is POST + JSON + local
 // + same-origin, because this server binds the LAN and none of these endpoints
 // carry an auth token of their own.
 
@@ -22,8 +22,6 @@ import {
 } from './board.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-
-const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 
 function sendFile(res, name) {
   res.sendFile(path.join(__dirname, name));
@@ -46,7 +44,7 @@ function route(fn) {
 // Rejects a state-changing request that a browser could have been tricked into
 // making, and refuses one from another machine outright. A cross-site form post
 // cannot set `Content-Type: application/json`, and cannot forge `Origin`; the
-// loopback check is what makes "remote board is read-only" true rather than
+// socket check is what makes "remote board is read-only" true rather than
 // cosmetic.
 export function mutationGuard(req, res, next) {
   if (req.method !== 'POST') {
@@ -69,8 +67,9 @@ export function mutationGuard(req, res, next) {
     res.status(403).json({ error: `cross-site mutation refused (Sec-Fetch-Site: ${site})` });
     return;
   }
-  if (!LOOPBACK.has(req.socket.remoteAddress)) {
-    res.status(403).json({ error: mutationFor(req).reason });
+  const mutation = mutationFor(req);
+  if (!mutation.allowed) {
+    res.status(403).json({ error: mutation.reason });
     return;
   }
   next();

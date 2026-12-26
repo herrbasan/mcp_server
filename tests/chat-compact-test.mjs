@@ -4,16 +4,27 @@
 import assert from 'assert';
 import fs from 'fs';
 import path from 'path';
-import { init, chat_create, chat_inject, chat_compact, chat_list } from '../src/agents/chat/index.js';
+import { init, chat_create, chat_inject, chat_compact, chat_list, chat_models } from '../src/agents/chat/index.js';
 
 const TEST_DIR = 'data/_test/chat-compact-test';
 const read = (response) => JSON.parse(response.content[0].text);
 const onDisk = (name) => JSON.parse(fs.readFileSync(path.join(TEST_DIR, `${name}.json`), 'utf8'));
+const gatewayModel = {
+    id: 'test-model',
+    owned_by: 'test-owner',
+    type: 'chat',
+    provider: 'Test Provider',
+    prettyName: 'Test Model',
+    capabilities: { toolCalling: true },
+    contextWindow: 128000,
+    cost: { input: 0.01 },
+    notes: 'all metadata survives'
+};
 
 await init({
     config: { agents: { chat: { dir: TEST_DIR } } },
     gateway: {
-        listModels: async () => [{ id: 'test-model' }],
+        listModels: async () => [gatewayModel],
         chat: async () => ({ content: 'ok' })
     },
     toolRouter: {
@@ -22,6 +33,10 @@ await init({
         call: async () => ({ content: [{ type: 'text', text: '{}' }], isError: false })
     }
 });
+
+const modelList = read(await chat_models());
+assert.strictEqual(modelList.count, 1);
+assert.deepStrictEqual(modelList.models, [{ ...gatewayModel, ownedBy: gatewayModel.owned_by }], 'chat.models preserves all gateway metadata and the ownedBy alias');
 
 const fill = async (name) => {
     await chat_create({ name, model: 'test-model' });

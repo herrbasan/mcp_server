@@ -58,7 +58,7 @@ const LAST_EVENTS_CAP = 20;
 function updateActivity(name, event, patch = {}) {
     let entry = ACTIVITY.get(name);
     if (!entry) {
-        entry = { phase: 'queued', hops: 0, currentTool: null, detail: null, phaseSince: now(), startedAt: now(), updatedAt: now(), tokensSoFar: 0, lastEvents: [] };
+        entry = { phase: 'queued', hops: 0, currentTool: null, detail: null, phaseSince: now(), startedAt: now(), updatedAt: now(), tokensSoFar: 0, deltaCount: 0, receivedChars: 0, receivedBytes: 0, lastEvents: [] };
         ACTIVITY.set(name, entry);
     }
     if (event) {
@@ -87,6 +87,14 @@ function validateTimeoutMs(v) {
         throw new Error('chat: timeoutMs must be a positive number of milliseconds (per-hop gateway request timeout), or null to reset to the config default');
     }
     return v;
+}
+
+function throwIfChatCancelled(signal) {
+    if (!signal?.aborted) return;
+    const reason = signal.reason?.message || 'caller cancelled the request';
+    const error = new Error(`chat_send: cancelled by caller: ${reason}`);
+    error.code = 'CHAT_CANCELLED';
+    throw error;
 }
 
 function toMcp(data) {
@@ -142,9 +150,8 @@ export async function chat_models() {
         ok: true,
         count: models.length,
         models: models.map(m => ({
-            id: m.id,
-            ...(m.owned_by !== undefined ? { ownedBy: m.owned_by } : {}),
-            ...(m.type !== undefined ? { type: m.type } : {})
+            ...m,
+            ...(m.owned_by !== undefined ? { ownedBy: m.owned_by } : {})
         }))
     });
 }
@@ -279,7 +286,12 @@ async function executeToolCall(toolCall, ctx, chain, sessionName, pr, hop) {
     // prompts must be a Map: routeToolCall re-scopes via prompts.get(agentName),
     // but our ctx.prompts was already re-scoped to a plain object by our own
     // dispatch — passing it through would crash every nested call.
-    const nestedCtx = { ...ctx, runChain: [...chain, sessionName], prompts: new Map() };
+    const nestedCtx = {
+        ...ctx,
+        runChain: [...chain, sessionName],
+        prompts: new Map(),
+        toolUsage: { client: ctx.toolUsage?.client ?? null, session: `chat:${sessionName}` },
+    };
     // Capture the tool's OWN progress messages into the registry (round-3
     // feedback: workshop tools report phases via ctx.progress — research,
     // storage batch, memory ops — and they were discarded at the session
@@ -357,7 +369,7 @@ function isConnectionFailure(err) {
     return /fetch failed|ECONNREFUSED|ECONNRESET|EPIPE|Gateway connection failed/i.test(err?.message || '');
 }
 
-async function chatWithTransientRetry({ model, wire, name, hops, timeoutMs }) {
+async function chatWithTransientRetry({ model, wire, name, hops, timeoutMs, signal, onDelta, onActivity }) {
     const call = () => GATEWAY.chat({
         model,
         messages: wire,
@@ -367,19 +379,26 @@ async function chatWithTransientRetry({ model, wire, name, hops, timeoutMs }) {
         stream: true,
         tools: [dispatcherDef()],
         timeoutMs: timeoutMs ?? CONFIG.requestTimeoutMs,
+        signal,
+        onDelta,
+        onActivity,
         clientSession: name
     });
     try {
+        throwIfChatCancelled(signal);
         return await call();
     } catch (err) {
         if (!isConnectionFailure(err)) throw err;
+        throwIfChatCancelled(signal);
         logger.warn(`[Chat] hop ${hops} gateway connection failed for session '${name}' — retrying once in ${TRANSIENT_RETRY_DELAY_MS / 1000}s (${err.message})`, null, 'Chat');
         updateActivity(name, `hop ${hops}: gateway unreachable — retrying once`, { detail: 'gateway retry' });
         await new Promise(r => setTimeout(r, TRANSIENT_RETRY_DELAY_MS));
+        throwIfChatCancelled(signal);
         try {
             return await call();
         } catch (retryErr) {
             if (!isConnectionFailure(retryErr)) throw retryErr;
+            throwIfChatCancelled(signal);
             throw new Error(
                 `chat_send: gateway unreachable after 2 attempts (${retryErr.message}). ` +
                 `This is a TRANSIENT infrastructure failure, not a session problem: session '${name}' and its history are intact and unchanged. ` +
@@ -396,7 +415,7 @@ async function runSend({ name, message, model: modelOverride, ctx, chain }) {
     activeRuns++;
     // Fresh registry entry for this run (resets any previous idle/error
     // summary) + progress reporter bound to the caller's progressToken.
-    updateActivity(name, null, { phase: 'queued', hops: 0, currentTool: null, tokensSoFar: 0, lastEvents: [], startedAt: now() });
+    updateActivity(name, null, { phase: 'queued', hops: 0, currentTool: null, tokensSoFar: 0, deltaCount: 0, receivedChars: 0, receivedBytes: 0, lastEvents: [], startedAt: now() });
     const pr = createProgressReporter(ctx?.progress);
     try {
         const session = loadSession(name);
@@ -410,6 +429,7 @@ async function runSend({ name, message, model: modelOverride, ctx, chain }) {
         let reply = null;
 
         while (true) {
+            throwIfChatCancelled(ctx?.signal);
             hops++;
             if (hops > CONFIG.maxHopsPerSend) {
                 throw new Error(`chat_send: hop cap exceeded (${CONFIG.maxHopsPerSend}) on session '${name}' after ${hops - 1} completed hops — history persists through the last completed hop; inspect via chat.history and continue with a new send`);
@@ -421,8 +441,34 @@ async function runSend({ name, message, model: modelOverride, ctx, chain }) {
             ];
             const waiting = `hop ${hops}: waiting for gateway`;
             pr.set(waiting, Math.min(95, hops * 5), true);
-            updateActivity(name, waiting, { phase: 'waiting-gateway', hops, detail: null, phaseSince: now() });
-            const res = await chatWithTransientRetry({ model, wire, name, hops, timeoutMs: session.timeoutMs });
+            updateActivity(name, waiting, { phase: 'waiting-gateway', hops, detail: null, phaseSince: now(), deltaCount: 0, receivedChars: 0, receivedBytes: 0 });
+            let hopBytes = 0;
+            let hopDeltas = 0;
+            const res = await chatWithTransientRetry({
+                model,
+                wire,
+                name,
+                hops,
+                timeoutMs: session.timeoutMs,
+                signal: ctx?.signal,
+                onActivity: meta => {
+                    hopBytes += meta.bytes || 0;
+                    updateActivity(name, null, hopDeltas === 0
+                        ? { receivedBytes: hopBytes, detail: `gateway stream active (${hopBytes} bytes)` }
+                        : { receivedBytes: hopBytes });
+                    if (hopDeltas === 0) pr.set(`hop ${hops}: gateway stream active (${hopBytes} bytes)`, Math.min(95, hops * 5 + 1));
+                },
+                onDelta: (content, meta) => {
+                    hopDeltas = meta.deltaCount;
+                    updateActivity(name, null, {
+                        deltaCount: meta.deltaCount,
+                        receivedChars: meta.totalChars,
+                        detail: `receiving response (${meta.totalChars} chars, ${meta.deltaCount} deltas)`
+                    });
+                    pr.set(`hop ${hops}: receiving response (${meta.totalChars} chars, ${meta.deltaCount} deltas)`, Math.min(95, hops * 5 + 2));
+                }
+            });
+            throwIfChatCancelled(ctx?.signal);
             mergeUsage(usageTotal, res.usage);
             updateActivity(name, null, { tokensSoFar: usageTotal.total_tokens });
 
@@ -531,6 +577,7 @@ export async function chat_create(args) {
 }
 
 export async function chat_send(args, ctx) {
+    throwIfChatCancelled(ctx?.signal);
     const name = requireString(args, 'name');
     const message = requireString(args, 'message');
     let modelOverride = null;
@@ -547,7 +594,10 @@ export async function chat_send(args, ctx) {
     if (chain.includes(name)) {
         throw new Error(`session ${name} is already upstream in this call chain`);
     }
-    return enqueue(name, () => runSend({ name, message, model: modelOverride, ctx, chain }));
+    return enqueue(name, () => {
+        throwIfChatCancelled(ctx?.signal);
+        return runSend({ name, message, model: modelOverride, ctx, chain });
+    });
 }
 
 export async function chat_inject(args, ctx) {
@@ -575,7 +625,11 @@ export async function chat_inject(args, ctx) {
         const router = toolRouter();
         // prompts: fresh Map — our ctx.prompts is the re-scoped plain object,
         // but routeToolCall expects the global Map (prompts.get(agentName)).
-        const toolCtx = { ...ctx, prompts: new Map() };
+        const toolCtx = {
+            ...ctx,
+            prompts: new Map(),
+            toolUsage: { client: ctx.toolUsage?.client ?? null, session: `chat:${name}` },
+        };
         const callText = async (method, payload) => {
             const result = await router.call(method, payload, toolCtx);
             const text = Array.isArray(result?.content)
@@ -649,6 +703,9 @@ export async function chat_status(args) {
         startedAt: e.startedAt,
         updatedAt: e.updatedAt,
         tokensSoFar: e.tokensSoFar,
+        deltaCount: e.deltaCount,
+        receivedChars: e.receivedChars,
+        receivedBytes: e.receivedBytes,
         lastEvents: e.lastEvents.length
     }));
     return toMcp({ ok: true, sessions });
@@ -728,6 +785,7 @@ export async function chat_compact(args, ctx) {
             messages: [{ role: 'user', content: `${SUMMARY_PROMPT}\n\n${transcript}` }],
             stream: false,
             timeoutMs: CONFIG.requestTimeoutMs,
+            signal: ctx?.signal,
             clientSession: name
         });
         if (!res.content) throw new Error('chat_compact: summarize produced empty content — history left untouched');

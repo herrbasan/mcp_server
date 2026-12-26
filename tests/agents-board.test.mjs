@@ -1477,8 +1477,32 @@ test('board: mutation guards refuse cross-origin, non-JSON, GET and non-loopback
   }
 });
 
-test('board: a non-loopback peer is told the board is read-only', () => {
-  const remote = { socket: { remoteAddress: '192.168.0.50' }, protocol: 'http', headers: { host: '192.168.0.100:3100' } };
+test('board: same-machine LAN access allows board mutations', () => {
+  const request = {
+    method: 'POST',
+    protocol: 'http',
+    headers: { host: '192.168.0.100:3100', origin: 'http://192.168.0.100:3100', 'content-type': 'application/json' },
+    socket: { localAddress: '192.168.0.100', remoteAddress: '192.168.0.100' },
+  };
+  assert.deepEqual(mutationFor(request), { allowed: true, reason: null });
+
+  let passed = false;
+  const res = {
+    status() {
+      assert.fail('a same-machine mutation must pass the guard');
+    },
+    json() {
+      assert.fail('a same-machine mutation must not receive an error');
+    },
+  };
+  mutationGuard(request, res, () => {
+    passed = true;
+  });
+  assert.equal(passed, true);
+});
+
+test('board: a different LAN client is told the board is read-only', () => {
+  const remote = { socket: { localAddress: '192.168.0.100', remoteAddress: '192.168.0.50' }, protocol: 'http', headers: { host: '192.168.0.100:3100' } };
   const decision = mutationFor(remote);
   assert.equal(decision.allowed, false);
   assert.match(decision.reason, /read-only/);
@@ -1500,10 +1524,10 @@ test('board: a non-loopback peer is told the board is read-only', () => {
       method: 'POST',
       protocol: 'http',
       headers: { host: '192.168.0.100:3100', origin: 'http://192.168.0.100:3100', 'content-type': 'application/json' },
-      socket: { remoteAddress: '192.168.0.50' },
+      socket: { localAddress: '192.168.0.100', remoteAddress: '192.168.0.50' },
     },
     res,
-    () => assert.fail('a non-loopback mutation must not pass the guard'),
+    () => assert.fail('a different LAN client must not pass the guard'),
   );
   assert.equal(status, 403);
   assert.match(payload.error, /read-only/);

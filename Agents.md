@@ -12,7 +12,7 @@
 - **Entry point**: `src/server.js` — HTTP server on port 3100.
 - **Transport**: Per-session SSE mapped by `sessionId`.
 - **Gateway client**: `src/gateway-client.js` — WebSocket to central LLM Gateway at localhost:3400.
-- **Agents**: `src/agents/` — agents (read-only VS Code agent-host observation), browser, chart, chat, codereview, dreaming, forge, github, harvest, image, inspector, llm, memory, nconvert, notepad, print, research, storage, stylereview, telemetry, vision.
+- **Agents**: `src/agents/` — agents (read-only VS Code agent-host observation), browser, chart, chat, codereview, dreaming, forge, github, harvest, image, inspector, llm, memory, nconvert, notepad, print, research, storage, stylereview, telemetry, tool-usage, vision, workspace (read-only, non-indexed source-tree mounts).
 - **Loader**: `src/agent-loader.js` — loads agents and registers tools.
 - **Config**: `config.json` (non-sensitive) + `.env` (sensitive).
 
@@ -74,6 +74,7 @@ Model routing is handled by the Gateway. Do not rely on a `models` section in `c
 
 - `src/` — server, gateway client, agent loader, agents.
 - `src/agents/` — agent implementations.
+- `src/lib/tool-usage.js` + `src/agents/tool-usage/` — common-router execution metrics (#65): one async nDB row per completed workshop tool with canonical name/outcome/duration and exposed transport identity, never arguments; bounded queue, loud failures, shutdown drain, 30-day pruning, and self-excluded `tool-usage.stats` aggregates. Requires the dedicated `tool_usage` DB mounted in `ndb serve`; reference: `documentation/tools/tool-usage.md`; tests: `npm run test:tool-usage`.
 - `src/upload.js` — upload handoff: `POST /upload` streams bytes to
   `data/uploads/<id>/<name>` and returns the absolute path any path-taking tool
   consumes directly; `/nconvert/upload` reuses the same writer. Spec:
@@ -84,66 +85,78 @@ Model routing is handled by the Gateway. Do not rely on a `models` section in `c
 - `src/agents/stylereview/` — UX/UI, NUI-pattern, and SVG/chart style review agent. Tier-0 deterministic Chromium geometry/spacing/typography/contrast/SVG/NUI probe + single-pass LLM UX/taste critique (`stylereview.review`). NUI pages inject the complete nui_wc2 registry, LLM cheatsheet, and component/addon docs; deterministic checks distinguish definite contract misuse from component opportunities and flag bespoke inline/stylesheet overrides on NUI components and their documented native children. The full-DOM audit includes dormant controls, and `probeInteractions` follows bounded multi-step usage flows while avoiding submit/destructive actions; reference: `documentation/tools/stylereview.md`; tests: `npm run test:stylereview`.
 - `docs/` — working documents (plans, handovers, notes). (Curated reference docs live in storage under `D:\MCP_Storage\documentation\`, not here.)
 - `documentation/` — in-repo reference docs: `fileops.md` (shared file-ops engine), `html-to-markdown.md` (shared HTML→CommonMark converter) and `documentation/tools/` (the full tool catalog — one doc per system plus `tools/overview.md` index).
-- `data/` — runtime data: dream maps, forge tools, storage, VDB index. Memories, notepad items and code-review findings live in the nDB service (`ndb serve`), not in this tree.
+- `data/` — runtime data: dream maps, forge tools, storage, VDB index. Memories, notepad items, code-review findings and tool-usage rows live in the nDB service (`ndb serve`), not in this tree.
 - `data/chat/sessions/` — persistent headless chat sessions (one pretty-printed JSON per session, owned by the `chat` agent).
 - `src/nCharts` — nCharts submodule (SVG diagrams).
 - `src/nui_wc2` — nui_wc2 submodule, canonical MD-Blocks renderer used by the print agent.
-### nConvert (universal document ingest)
+### nConvert (standalone conversion microservice)
 
-**The engine is not in this repo.** Conversion, job records and the artefact
-folders belong to `ndeck-server` (`D:\DEV\nDeck`); the tools below are
-an HTTP proxy to it (`agents.nconvert.serviceUrl`, default
-`http://127.0.0.1:3300`) and keep their names, arguments and response shapes.
-The `nConvert/` submodule, its N-API build, the ingest queue and the native
-process pool were removed from mcp_server on 2026-11-11 — do not reintroduce
-them here. Engine spec: `nDeck/nConvert/docs/SPEC.md`; backend plan:
-`nDeck/docs/rust-backend-plan.md`.
+**The engine and service are not in this repo.** Canonical code lives in
+`D:\DEV\nConvert`: `nconvert-service` + isolated `nconvert-worker` on
+nHttp/nLogger. This agent is a thin HTTP adapter (`agents.nconvert.serviceUrl`,
+default `http://127.0.0.1:3520`). Storage-relative tool paths resolve against
+`agents.storage.root`; absolute paths pass through. Do not reintroduce NAPI,
+native process pools, queues or artefact ownership here. Engine/service spec:
+`D:\DEV\nConvert\docs\SPEC.md`.
 
-Lane status (2026-11-11): **mechanical is live** for every format the engine
-supports — txt/csv/tsv/md (validated passthrough), json/yaml/toml/xml, pdf text,
-docx/doc, pptx, xlsx/xlsb/xls, odt/odp/ods, epub, eml/mbox, rtf. `depth: "deep"`,
-OCR of scans/standalone images, `nconvert.summarize` (L0) and `nconvert.verify`
-(audit) are not implemented in the service yet: each answers with an explicit
-refusal naming what is missing, never a silent downgrade to mechanical output.
-An unreachable service is a loud error naming the URL and the start command.
+Current slice (2026-12-06): **mechanical conversion and capabilities are live**.
+`nconvert.convert` / `nconvert.enqueue` run inline, return `{ result, manifest,
+reused }`, and write under the service's configured `storage/ingest`. Identical
+bytes + engine + settings reuse; `force: true` creates a fresh item. Deep/OCR,
+job history/cancel, item listing, MCP layer fetch, summary and verify answer
+with explicit unavailability. There is no nDB, nDeck or NAPI fallback in the path.
 
-- **MCP tools**: `nconvert.convert` / `nconvert.enqueue` (mechanical inline;
-  identical bytes with the same settings reuse the item, `force: true`
-  reconverts), `nconvert.jobs`, `nconvert.job` (`since`, `activityLimit`),
-  `nconvert.cancel`, `nconvert.capabilities`, `nconvert.items`,
-  `nconvert.fetch`, `nconvert.summarize`, `nconvert.verify`.
-- **Artefact**: a self-contained item under storage `ingest/<id>/` —
-  `original.<ext>` (provenance), `document.md` (L1 MD-Blocks + conversion
-  frontmatter), `meta.json` (detection verdict, stats, ALL warnings),
-  `item.json` (manifest), `assets/` (extracted binaries). The folder relocates
-  as a unit.
-- **NUI UX** (`/nconvert`): source harness with drag/drop upload and server paths,
-  live route totals + timed steps + filterable decision log, and NUI-rendered
-  L0/L1 results with layer links. Uploads use raw octet-stream bodies under the
-  existing input cap and are cleaned at completion. MCP submit/job responses carry
-  structured `ui` actions (`/nconvert?job=…` or `?item=…`), so an LLM can open the
-  progress/result surface directly. Files: `ui-api.js`, `ui.html`, `ui.js`, `ui.css`.
-- **REST + SSE** (dashboard surface): `GET/POST /nconvert/jobs`,
-  `GET /nconvert/jobs/:id` (`?since=N`), `POST /nconvert/jobs/:id/cancel`,
-  `POST /nconvert/upload`, `GET /nconvert/items/:id`,
-  `GET /nconvert/events` (SSE: `queue.snapshot` on connect, then `job.*`), and
-  `GET /files/<path>` — a proxy to the engine's artefact namespace, which stays
-  same-origin for the review UI (the service binds loopback).
-- **Tests**: `npm run test:nconvert` runs `nconvert-service-smoke.mjs` (the MCP
-  proxy against a live service) and `nconvert-ux-test.mjs` (page, upload, item
-  payload, `/files` proxy). Both require nDeck to be running.
-- Operator doc: `documentation/tools/nconvert.md`; handover:
-  `docs/nconvert-handover.md`. The MCP server is nPM service
-  `agent_orchestrator` — restart via
-  `POST http://192.168.0.100:9333/api/services/agent_orchestrator/restart`
-  (permitted for this project).
+- **Artefact:** `original.<ext>`, `document.md`, `meta.json`, `item.json` and
+  optional `assets/`; the convert response carries absolute paths. The folder
+  relocates as a unit.
+- **Legacy review surface:** `/nconvert` UI, `/nconvert/jobs`, `/nconvert/events`,
+  `/nconvert/upload` and the old `/files` proxy are not registered by this
+  adapter slice. `ui-api.js` and friends remain as migration reference only.
+- **Tests:** `npm run test:nconvert` runs `nconvert-standalone-smoke.mjs`, which
+  spawns an isolated temporary nConvert service and proves DOCX conversion,
+  storage-relative paths, reuse and explicit refusals. `test:nconvert-legacy`
+  retains the old nDeck/UI smoke tests for migration history.
+- **Deployment:** nPM owns the `nconvert` service definition (stopped when
+  registered; start is a human lifecycle action). The MCP server is nPM service
+  `agent_orchestrator`; its restart/reload is also a human action. Later nDeck
+  adopts the same nConvert service definition directly.
 - `tests/` — benchmarks and quick tests.
 - `_Archive/` — archived modules and old plans.
 
 ### Print (MD-Blocks → PDF)
 
-- **MCP tools**: `print.render` (NUI → Chromium PDF + exact PDFium page previews)
-  and `print.preview` (rasterize selected pages of an existing PDF).
+- **MCP tools**: `print.render` (NUI → Chromium PDF; the reply is a text page
+  map, page images only for the pages named) and `print.preview` (rasterize
+  selected pages of an existing PDF).
+- **Pagination is text, pictures are on demand.** Every render first prints an
+  image-free probe — a hidden image keeps its box, so it paginates identically
+  at a fraction of the cost — and maps each target to page + position from the
+  PDF text layer. That page map is the tool's reply. Nothing is rasterized
+  unless asked: `print.render` makes images for `pages` (every page only with
+  `preview: true`, bounded by `maxPages`). Pictures of large opaque
+  illustrations are printed from same-pixel-dimension JPEG copies, because
+  Chromium passes a JPEG source through but re-encodes anything else losslessly
+  (5.9 s / 97 MB → 0.9 s on the book); the original images are printed only for
+  the deliverable (`POST /print/api/pdf`). Marker text ends in a separator
+  (`MBTARGET_<token>_<index>_`): without it a query for index 572 also matches
+  the marker of index 5720 and the first hit reports a page the target never
+  touched (issue #100). A marker that still matches twice is reported as a
+  warning instead of being trusted.
+- **The page editor paginates in the browser, not on the server.** `/print` is
+  a control surface plus an iframe (`/print/preview.html`) that renders the
+  document with the same `document.js` the print page uses and fragments it
+  into page-sized CSS columns — one column is one page, a break is a column
+  break (`break-before: page` is ignored inside multicol, so the preview
+  carries its own break classes). Geometry comes from the layout itself
+  (`getClientRects()[0]` against its column); page views are clones of the
+  measured flow, translated to their column, virtualized to the visible pages
+  plus one. No PDF is printed and nothing is rasterized to show a page.
+  Measured: book open 3.6 s → 0.35 s, break toggle 1.36 s → 60 ms; 240-page
+  document open 6.9 s → 0.6 s, toggle 6.0 s → 0.55 s. Saving asks the server
+  for the pagination of the printed PDF (`POST /print/api/verify`, probe only)
+  and reports any divergence — the PDF stays authoritative. Editor REST:
+  `open` (source only, no Chromium), `verify`, `pdf`, `save`, `close`, plus
+  `GET /print/source/<token>/…` for the document's own media.
 - **PDFium** left this repo with the nConvert engine: `agents.print.pdfiumModule`
   and `agents.print.pdfiumPath` name the addon and its DLLs inside the engine
   installation. Both are required at startup, so a missing addon stops the agent
@@ -151,18 +164,17 @@ An unreachable service is a loud error naming the URL and the start command.
 - **Visual page editor**: path-based `print.render` results advertise a structured
   `ui` action (`Edit page breaks`, `/print?path=…`, `mode: preview`) so chat can
   open the editor from the tool bubble; inline-markdown renders omit it. At
-  `/print?path=vita/vita_ai_change_manager_v4.md`, the editor shows exact PDF
-  pages and breaks them on the paper itself — hovering a page reveals a
-  line and handle at each semantic target's real vertical position; clicking sets
-  that break and clears any other within 2.5% of a page height. Targets are
+  `/print?path=vita/vita_ai_change_manager_v4.md`, the editor shows the
+  document's pages and breaks them on the paper itself — hovering a page reveals
+  a line and handle at each semantic target's real vertical position; clicking
+  sets that break and clears any other within 2.5% of a page height. Targets are
   sections, blocks, columns **and paragraphs** (content-addressed `p-<hash>`
-  IDs; boxed presets are excluded so a break cannot tear a card). Break-only changes
-  reuse the session's loaded Chromium page (~1 s); style/format/orientation/
-  section-per-page reload it (~2.5 s). Changes rerender
-  non-destructively; Save writes `print.breakBefore`/`print.breakAfter` plus the
-  visible design options to frontmatter. Target geometry comes from nConvert
-  `searchText` reading absolute-positioned marker spans out of the PDF text
-  layer (page **and** y), not from DOM guesses.
+  IDs; boxed presets are excluded so a break cannot tear a card). Changes
+  repaginate in the browser without touching the source; Save writes
+  `print.breakBefore`/`print.breakAfter` plus the visible design options to
+  frontmatter and then verifies the printed PDF against the preview. Target
+  geometry comes from the browser's own layout; the print path still measures
+  the PDF with nConvert `searchText` over marker spans (page **and** y).
 - **Hosted editor lifecycle events** (#74): the chat parent may append an opaque
   `hostInstanceId` and exact `parentOrigin` to `/print`. When that origin is in
   `agents.print.parentOrigins`, the editor posts `saved` and `closed`

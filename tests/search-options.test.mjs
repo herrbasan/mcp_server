@@ -5,6 +5,7 @@ import {
     resolveSearchOptions,
     describeSearchOptions,
 } from '../src/agents/vdb/search-options.js';
+import { serializeSearchTiming } from '../src/agents/vdb/index.js';
 
 const BASE_HYBRID = {
     enabled: true,
@@ -122,4 +123,11 @@ test('resolveSearchOptions rejects invalid search keys and impossible combinatio
         rerankerAvailable: true,
         diversityField: 'parent_id',
     }), /cannot both be off/);
+});
+
+test('serializeSearchTiming keeps numeric tookMs and legacy text on the same measurement', () => {
+    const timing = serializeSearchTiming({ totalMs: 42.24, embedMs: 12.04, searchMs: 8.44, rerankMs: null });
+    assert.equal(timing.tookMs, 42.2);
+    assert.equal(timing.text, 'took: 42.2ms (embed 12.0ms, nvdb 8.4ms)');
+    assert.equal(JSON.parse(JSON.stringify({ tookMs: timing.tookMs })).tookMs, 42.2);
 });
