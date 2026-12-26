@@ -203,6 +203,31 @@ chat state, no transcript, no events. Each approval entry carries `toolCallId`,
 returned `cursor` continues in `agents.watch`. An empty `pending` array means
 nothing is waiting right now.
 
+### `agents.events` (#104)
+
+Arguments: `{session*, chat?, host?, since?, turnId?, pendingId?, diagnostics?, limit?}`.
+
+A scoped, normalized event feed for chat-native orchestration: one host+session+chat
+(optionally narrowed to one `turnId` or delegated `pendingId` — never both). Each
+event is a compact projection of one of five kinds:
+
+- `started` — a turn started (`turnId`, optional `pendingId`, model id, message length)
+- `progress` — delta char count, activity label, tool start metadata, or pending-message set/removed
+- `attention` — an approval or input prompt awaiting a person
+- `artifact` — a file-mutating tool call (`write|edit|create|patch|replace|apply|save|delete|remove|rename|move|mkdir`)
+- `terminal` — turn ended with `hostState`, `terminalState`, `outcome`/`outcomeBasis`, duration and (on `chat/error`) the redacted error summary
+
+Raw reasoning, response text, terminal output and tool arguments/results are omitted;
+diagnostic text is a privileged opt-in (`diagnostics:true`, refused unless
+`agents.agents.allowDiagnostics: true`) and is then truncated and redacted.
+
+Cursor + snapshot reconnect mirrors `agents.watch`: a call without `since` returns
+`snapshot:true`, the compact current `state` and a cursor; pass the cursor back to drain
+only newer events (exact, no duplicates). `limit` caps events (default 200, max 500);
+a cut page sets `truncated:true` and its cursor resumes at the last included event.
+Multi-user boundary: mcp_server supplies target-scoped data only — the chat backend
+authorizes the owning user/conversation before relaying to any browser client.
+
 ### `agents.send`
 
 Arguments: `{session*, chat?, text*, mode?, model?, host?}`. `text` is nonempty

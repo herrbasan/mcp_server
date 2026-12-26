@@ -222,6 +222,34 @@ export async function agents_pending(args) {
   }
 }
 
+export async function agents_events(args) {
+  let host = null;
+  try {
+    const options = args || {};
+    const { descriptors } = discover();
+    if (descriptors.length === 0) throw new Error('no local agent host is registered');
+
+    const descriptor = selectHosts(descriptors, options.host)[0];
+    host = hostFor(descriptor);
+
+    const payload = await host.feed({
+      session: options.session,
+      chat: options.chat,
+      since: options.since,
+      turnId: options.turnId,
+      pendingId: options.pendingId,
+      diagnostics: options.diagnostics === true,
+      limit: options.limit,
+    });
+    const text = JSON.stringify(payload);
+    host.assertClean(text);
+    return okText(text);
+  } catch (e) {
+    if (!host) return fail(redactUrls(e.message));
+    return fail(errorText(host.describeError(e)));
+  }
+}
+
 export async function agents_send(args) {
   let host = null;
   try {

@@ -21,6 +21,7 @@ export function configure(raw) {
   settings = { ...DEFAULTS };
   for (const key of Object.keys(DEFAULTS)) {
     if (typeof config[key] === 'number' && Number.isFinite(config[key])) settings[key] = config[key];
+    if (typeof DEFAULTS[key] === 'boolean' && typeof config[key] === 'boolean') settings[key] = config[key];
   }
   if (Array.isArray(config.protocolVersions) && config.protocolVersions.length) {
     settings.protocolVersions = config.protocolVersions.map(String);

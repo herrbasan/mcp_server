@@ -2152,3 +2152,153 @@ test('control: send with model reports verified:false loudly when the host drops
     await host.dispose();
   }, { activeTurnOverride: null, autoConsumeQueued: true, stripMessageModel: true, providers: MODEL_PROVIDERS });
 });
+
+// ---------- normalized scoped event feed (#104) ----------
+
+test('events: feed is target-scoped, compact, and reconnects from its cursor (#104)', async () => {
+  await withFakeHost('tcp', async (fake, transport) => {
+    const host = liveHost(transport);
+    const first = await host.feed({ session: SESSION, chat: CHAT });
+    assert.equal(first.snapshot, true, 'a fresh call is a snapshot');
+    assert.deepEqual(first.events, [], 'history is not replayed blindly on a fresh call');
+    assert.equal(first.scope.session, SESSION);
+    assert.equal(first.scope.chat, CHAT);
+    assert.ok(first.state && first.state.activeTurn, 'screen snapshot carries the compact live state');
+    assert.equal(typeof first.cursor, 'string');
+
+    fake.emit(CHAT, {
+      type: 'chat/turnStarted',
+      turnId: 'turn-9',
+      startedAt: '2026-12-26T10:00:00.000Z',
+      message: { text: 'secret reasoning plan', model: { id: 'llm-gateway/deepseek-flash-chat' } },
+    });
+    fake.emit(CHAT, { type: 'chat/delta', turnId: 'turn-9', content: 'hello world' });
+    fake.emit(CHAT, { type: 'chat/toolCallStart', turnId: 'turn-9', toolCallId: 'tc-1', toolName: 'apply_patch', displayName: 'Apply patch' });
+    fake.emit(CHAT, { type: 'chat/toolCallStart', turnId: 'turn-9', toolCallId: 'tc-2', toolName: 'readFile', displayName: 'Read' });
+    fake.emit(CHAT, { type: 'chat/toolCallReady', turnId: 'turn-9', toolCallId: 'tc-3' });
+    fake.emit(CHAT, { type: 'chat/turnComplete', turnId: 'turn-9', duration: 5 });
+    fake.emit('ahp-session:/99999999-9999-9999-9999-999999999999', { type: 'chat/delta', turnId: 'turn-other', content: 'not mine' });
+    fake.emit('ahp-chat:/other', { type: 'chat/delta', turnId: 'turn-9', content: 'sibling chat' });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    const drained = await host.feed({ session: SESSION, chat: CHAT, since: first.cursor });
+    assert.equal(drained.snapshot, false);
+    assert.deepEqual(drained.events.map((e) => e.type), ['started', 'progress', 'artifact', 'progress', 'attention', 'terminal']);
+    assert.ok(drained.events.every((e) => e.host === 'ahp-host' || typeof e.host === 'string'));
+    assert.ok(drained.events.every((e) => e.session === SESSION && e.chat === CHAT), 'only this chat is in scope');
+    assert.ok(drained.events.every((e) => e.turnId === 'turn-9'));
+    const delta = drained.events[1];
+    assert.deepEqual(delta.progress, { kind: 'delta', chars: 11 }, 'delta is a scalar, never its content');
+    assert.equal(/hello world/.test(JSON.stringify(drained.events)), false, 'response text never leaves by default');
+    assert.equal(/secret reasoning plan/.test(JSON.stringify(drained.events)), false, 'turn message text never leaves by default');
+    assert.equal(drained.events[2].artifact.toolName, 'apply_patch');
+    assert.equal(drained.events[4].attention.kind, 'approval');
+    assert.equal(drained.events[5].terminalState, 'complete');
+    assert.equal(drained.events[5].outcome, 'unknown');
+    assert.equal(drained.events[5].duration, 5);
+    assert.equal(typeof drained.cursor, 'string');
+    assert.notEqual(drained.cursor, first.cursor);
+
+    const caughtUp = await host.feed({ session: SESSION, chat: CHAT, since: drained.cursor });
+    assert.deepEqual(caughtUp.events, [], 'cursor replay is exact — no duplicates');
+
+    // A fresh host instance (service restart) reconnects by snapshot without replay.
+    await host.dispose();
+    const restarted = liveHost(transport);
+    const again = await restarted.feed({ session: SESSION, chat: CHAT });
+    assert.equal(again.snapshot, true);
+    fake.emit(CHAT, { type: 'chat/delta', turnId: 'turn-9', content: 'after restart' });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const afterRestart = await restarted.feed({ session: SESSION, chat: CHAT, since: again.cursor });
+    assert.deepEqual(afterRestart.events.map((e) => e.type), ['progress']);
+    assert.equal(afterRestart.events[0].progress.chars, 13);
+    await restarted.dispose();
+  });
+});
+
+test('events: turnId and pendingId scopes keep tasks apart (#104)', async () => {
+  await withFakeHost('tcp', async (fake, transport) => {
+    const host = liveHost(transport);
+    const start = await host.feed({ session: SESSION, chat: CHAT });
+
+    fake.emit(CHAT, { type: 'chat/pendingMessageSet', id: 'pnd-A', kind: 'steering', message: { text: 'addendum A' } });
+    fake.emit(CHAT, { type: 'chat/turnStarted', turnId: 'turn-A', startedAt: '2026-12-26T10:00:00.000Z', message: { text: 'A' }, queuedMessageId: 'pnd-A' });
+    fake.emit(CHAT, { type: 'chat/delta', turnId: 'turn-A', content: 'alpha work' });
+    fake.emit(CHAT, { type: 'chat/turnStarted', turnId: 'turn-B', startedAt: '2026-12-26T10:01:00.000Z', message: { text: 'B' }, queuedMessageId: 'pnd-B' });
+    fake.emit(CHAT, { type: 'chat/delta', turnId: 'turn-B', content: 'beta work' });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    const onlyA = await host.feed({ session: SESSION, chat: CHAT, since: start.cursor, turnId: 'turn-A' });
+    assert.ok(onlyA.events.length >= 2);
+    assert.ok(onlyA.events.every((e) => e.turnId === 'turn-A'));
+    assert.equal(onlyA.boundTurnId, 'turn-A');
+
+    const onlyPendingA = await host.feed({ session: SESSION, chat: CHAT, since: start.cursor, pendingId: 'pnd-A' });
+    assert.ok(onlyPendingA.events.length >= 2, 'the handle event and its bound turn are included');
+    assert.ok(onlyPendingA.events.every((e) => e.pendingId === 'pnd-A' || e.turnId === 'turn-A'));
+    assert.equal(onlyPendingA.boundTurnId, 'turn-A');
+    assert.equal(onlyPendingA.events.some((e) => e.turnId === 'turn-B' || e.pendingId === 'pnd-B'), false, 'task B never leaks into task A');
+
+    const onlyB = await host.feed({ session: SESSION, chat: CHAT, since: start.cursor, pendingId: 'pnd-B' });
+    assert.ok(onlyB.events.every((e) => e.pendingId === 'pnd-B' || e.turnId === 'turn-B'));
+    assert.equal(onlyB.events.some((e) => e.turnId === 'turn-A' || e.pendingId === 'pnd-A'), false, 'task A never leaks into task B');
+
+    await assert.rejects(
+      () => host.feed({ session: SESSION, chat: CHAT, since: start.cursor, turnId: 'turn-A', pendingId: 'pnd-A' }),
+      /either turnId or pendingId/,
+    );
+    await host.dispose();
+  });
+});
+
+test('events: diagnostics are a privileged opt-in and redacted when enabled (#104)', async () => {
+  await withFakeHost('tcp', async (fake, transport) => {
+    const host = liveHost(transport);
+    const start = await host.feed({ session: SESSION, chat: CHAT });
+    fake.emit(CHAT, { type: 'chat/delta', turnId: 'turn-1', content: `see https://x.test/a?token=supersecretvalue and ${'z'.repeat(400)}` });
+    fake.emit(CHAT, { type: 'chat/turnStarted', turnId: 'turn-1', startedAt: '2026-12-26T10:00:00.000Z', message: { text: 'planned secret' } });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    await assert.rejects(
+      () => host.feed({ session: SESSION, chat: CHAT, since: start.cursor, diagnostics: true }),
+      /privileged opt-in/,
+    );
+    const compact = await host.feed({ session: SESSION, chat: CHAT, since: start.cursor });
+    assert.equal(compact.events.every((e) => e.diagnostics === undefined), true);
+
+    const privileged = liveHost(transport, { allowDiagnostics: true });
+    const privilegedStart = await privileged.feed({ session: SESSION, chat: CHAT });
+    fake.emit(CHAT, { type: 'chat/delta', turnId: 'turn-1', content: `see https://x.test/a?token=supersecretvalue and ${'z'.repeat(400)}` });
+    fake.emit(CHAT, { type: 'chat/turnStarted', turnId: 'turn-1', startedAt: '2026-12-26T10:00:00.000Z', message: { text: 'planned secret' } });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const detailed = await privileged.feed({ session: SESSION, chat: CHAT, since: privilegedStart.cursor, diagnostics: true });
+    const withDiag = detailed.events.find((e) => e.diagnostics && e.diagnostics.content);
+    assert.ok(withDiag, 'diagnostics present only under the opt-in');
+    assert.match(withDiag.diagnostics.content, /token=<redacted>/);
+    assert.equal(withDiag.diagnostics.content.includes('supersecretvalue'), false);
+    assert.ok(withDiag.diagnostics.content.length <= 301, 'diagnostic text is truncated');
+    await privileged.dispose();
+  });
+});
+
+test('events: response is bounded and the cursor resumes at the last included event (#104)', async () => {
+  await withFakeHost('tcp', async (fake, transport) => {
+    const host = liveHost(transport);
+    const start = await host.feed({ session: SESSION, chat: CHAT });
+    for (let i = 0; i < 10; i += 1) fake.emit(CHAT, { type: 'chat/delta', turnId: 'turn-1', content: String(i) });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    const page1 = await host.feed({ session: SESSION, chat: CHAT, since: start.cursor, limit: 3 });
+    assert.equal(page1.events.length, 3);
+    assert.equal(page1.truncated, true);
+    const page2 = await host.feed({ session: SESSION, chat: CHAT, since: page1.cursor, limit: 3 });
+    assert.equal(page2.events.length, 3);
+    const page3 = await host.feed({ session: SESSION, chat: CHAT, since: page2.cursor, limit: 3 });
+    assert.equal(page3.events.length, 3);
+    const page4 = await host.feed({ session: SESSION, chat: CHAT, since: page3.cursor, limit: 3 });
+    assert.equal(page4.events.length, 1);
+    const seqs = [...page1.events, ...page2.events, ...page3.events, ...page4.events].map((e) => e.seq);
+    assert.equal(new Set(seqs).size, 10, 'paginated cursor replay has no overlaps or gaps');
+    await host.dispose();
+  });
+});

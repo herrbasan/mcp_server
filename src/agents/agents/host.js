@@ -23,6 +23,7 @@ import { RpcClient, CONTROL_ACTIONS, CONTROL_REFUSAL, assertDispatchable } from 
 import { resolveToken } from './registry.js';
 import { redact, assertNoSecret } from './redact.js';
 import { projectSessionState, projectChatState, mergePending, findToolCall, findTurn, projectTask, nativePath, projectWatchCompact, pendingFromChat } from './project.js';
+import { normalizeFeedEntry, scopeFeedEvents, projectFeedState } from './feed.js';
 
 const ROOT = 'ahp-root://';
 const SESSION_PREFIX = 'ahp-session:/';
@@ -52,6 +53,9 @@ export const DEFAULTS = Object.freeze({
   createTimeoutMs: 120000,
   createReadyTimeoutMs: 15000,
   createReadyPollMs: 250,
+  // Privileged opt-in for the normalized feed's diagnostic text (#104). Off by
+  // default: raw reasoning, output and tool payloads never leave the host.
+  allowDiagnostics: false,
   protocolVersions: ['1.2.0', '1.1.0', '1.0.0'],
 });
 
@@ -1078,6 +1082,86 @@ export class Host {
     payload.events = drain.events;
     payload.truncated = drain.truncated;
     return view === 'compact' ? projectWatchCompact(payload) : payload;
+  }
+
+  // Scoped, normalized event feed (#104). Same cursor/snapshot contract as
+  // watch: a fresh call (no `since`) is a snapshot + cursor; a reconnect passes
+  // the cursor and drains only new events for this session+chat. Events are
+  // compact projections (started/progress/attention/artifact/terminal) — raw
+  // reasoning, output and tool payloads are omitted unless diagnostics is
+  // enabled by the privileged config flag, then truncated and redacted.
+  async feed({ session, chat, since, turnId, pendingId, diagnostics = false, limit = 200, onTarget } = {}) {
+    if (session === undefined || session === null) {
+      throw new Error('agents.events needs a session: the feed is always target-scoped');
+    }
+    if (turnId !== undefined && (typeof turnId !== 'string' || !turnId)) {
+      throw new Error('turnId must be a non-empty string when present');
+    }
+    if (pendingId !== undefined && (typeof pendingId !== 'string' || !pendingId)) {
+      throw new Error('pendingId must be a non-empty string when present');
+    }
+    if (turnId && pendingId) throw new Error('pass either turnId or pendingId, not both');
+    if (diagnostics === true && this.#config.allowDiagnostics !== true) {
+      throw new Error(
+        'agents.events: diagnostics is a privileged opt-in disabled by config (agents.agents.allowDiagnostics: true)',
+      );
+    }
+    const cursor = parseCursor(since);
+    const target = await this.#resolveSessionChat({ session, chat, forControl: false });
+    if (typeof onTarget === 'function') {
+      onTarget({ host: this.#descriptor.id, session: target.session, chat: target.chat });
+    }
+    if (!target.chat) throw new Error(`session ${target.session} has no chat to read events from`);
+    const viewScope = chatScope(target.session, target.chat);
+    if (cursor && cursor.scope !== viewScope) {
+      throw new Error(
+        `cursor belongs to ${describeScope(cursor.scope)}, not ${describeScope(viewScope)}; omit "since" to re-base`,
+      );
+    }
+    const pendingHint = pendingId ? this.#pendingMeta.get(pendingId) || null : null;
+    const drain = this.#drain(cursor ? cursor.seq : null, [target.session, target.chat], viewScope);
+    const normalized = [];
+    for (const entry of drain.events) {
+      const events = normalizeFeedEntry({
+        host: this.#descriptor.id,
+        session: target.session,
+        chat: target.chat,
+        entry,
+        pendingHint,
+        includeDiagnostics: diagnostics === true,
+        redact: (text) => this.redact(text),
+      });
+      for (const event of events) normalized.push(event);
+    }
+    const scoped = scopeFeedEvents(normalized, { turnId, pendingId, pendingHint });
+    const max = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 500) : 200;
+    const events = scoped.slice(0, max);
+    const truncatedByLimit = scoped.length > events.length;
+    const lastSeq = events.length ? events[events.length - 1].source.serverSeq : null;
+    const outCursor = cursor && lastSeq !== null ? cursorOf(lastSeq, viewScope) : drain.cursor;
+    const boundTurnId = turnId
+      || (pendingId && (pendingHint?.turnId || events.find((e) => e.type === 'started' && e.pendingId === pendingId)?.turnId))
+      || null;
+    return {
+      host: this.#descriptor.id,
+      protocolVersion: this.#protocolVersion || undefined,
+      session: target.session,
+      chat: target.chat,
+      scope: {
+        host: this.#descriptor.id,
+        session: target.session,
+        chat: target.chat,
+        ...(turnId ? { turnId } : {}),
+        ...(pendingId ? { pendingId } : {}),
+      },
+      snapshot: !cursor,
+      ...(!cursor ? { state: projectFeedState(target.chatState) } : {}),
+      ...(boundTurnId ? { boundTurnId } : {}),
+      cursor: outCursor,
+      events,
+      truncated: drain.truncated || truncatedByLimit,
+      diagnostics: diagnostics === true,
+    };
   }
 
   // Pending confirmations and chat input for one chat — and nothing else: no

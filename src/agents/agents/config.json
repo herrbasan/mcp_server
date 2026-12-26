@@ -53,6 +53,24 @@
             }
         },
         {
+            "name": "agents_events",
+            "description": "Scoped, normalized event feed for one session+chat (#104), optionally narrowed to one turnId or delegated pendingId. Compact by default: each event is one of started | progress | attention | artifact | terminal with identity (eventId, seq, host, session, chat, turnId, pendingId), occurrence time, source action name and bounded scalars — raw reasoning, response text, terminal output and tool arguments/results are omitted. started = turn started; progress = delta char count, activity label, tool start (or pending-message set/removed); attention = approval/input prompt; artifact = a file-mutating tool call (write/edit/create/patch/apply/delete/rename/move); terminal = turn ended with host state, outcome/outcomeBasis, duration and (for chat/error) the redacted error type/message/resumability. Cursor + snapshot reconnect: a call without `since` returns snapshot:true with the current compact state and a cursor; pass that cursor as `since` to drain only newer events. Events are strictly target-scoped; the chat backend authorizes the owning user/conversation before relaying to any client. diagnostics:true includes truncated, redacted text and is refused unless the host has agents.agents.allowDiagnostics enabled (privileged opt-in).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "description": "Session handle from agents.sessions. Required — the feed is always target-scoped." },
+                    "chat": { "type": "string", "description": "Chat handle; defaults to the session's default chat." },
+                    "host": { "type": "string", "description": "Host handle; required when several hosts are registered." },
+                    "since": { "type": "string", "description": "Opaque cursor bound to this session+chat (returned by a previous agents.events call). Omit for a snapshot + fresh cursor." },
+                    "turnId": { "type": "string", "description": "Only events belonging to this turn. Mutually exclusive with pendingId." },
+                    "pendingId": { "type": "string", "description": "Only events carrying this delegated pending handle or belonging to the turn it was bound to. Mutually exclusive with turnId." },
+                    "diagnostics": { "type": "boolean", "description": "Privileged opt-in: include truncated, redacted diagnostic text (message/content/intention). Refused unless agents.agents.allowDiagnostics is true." },
+                    "limit": { "type": "integer", "description": "Maximum events returned (default 200, cap 500). Truncated responses set truncated:true and the returned cursor resumes at the last included event." }
+                },
+                "required": ["session"]
+            }
+        },
+        {
             "name": "agents_send",
             "description": "Send an instruction into an EXISTING session's chat — the same chat the user sees in VS Code — and return immediately. Non-blocking: it ends at the host's acceptance echo and returns an opaque pending handle plus a watch cursor for that session+chat, never holding the call open for the turn. mode auto steers the running turn when one is active and queues otherwise; steer is refused on an idle chat because the host would retain the message silently; queue is always allowed. Optional `model` pins the model for the turn this message starts: it is validated against the host root's advertised model catalogue (exact ModelSelection id, or the single explicit mapping `llm-gateway/<id>` for a gateway model id), carried as Message.model, and verified from the started turn's message or the queued pending message; a steering message cannot change a running turn's model, so model + active turn is refused unless mode:\"queue\". A model that is not advertised, or whose selection the host does not report back, returns model.verified:false with a note — never a silent default. The text appears in the editor as a user message. The turn can still stop on a tool-call confirmation that only the user can answer — this tool never approves anything. state: started (turnId present only when an observed consumption event proves it), pending (still queued), rejected (rejectionReason explains), or unconfirmed (no echo, or the pending entry vanished with no consumption observed — verify with agents.watch; never assume success). Progress is read with agents.watch({session, chat, since: cursor}).",
             "inputSchema": {

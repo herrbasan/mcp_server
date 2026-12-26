@@ -1712,6 +1712,7 @@ IMPORTANT RULES
 
         "agents.endpoints": "agents_endpoints", "agents.sessions": "agents_sessions",
         "agents.watch": "agents_watch", "agents.pending": "agents_pending",
+        "agents.events": "agents_events",
         "agents.send": "agents_send", "agents.cancel": "agents_cancel",
         "agents.approve": "agents_approve", "agents.create": "agents_create",
 
